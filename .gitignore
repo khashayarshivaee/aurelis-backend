@@ -25,3 +25,15 @@ _ide_helper.php
 Homestead.json
 Homestead.yaml
 Thumbs.db
+
+# Local credentials and database artifacts
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db
+*.db-*
+*.sql
+*.sql.gz
+*.pem
+*.key
