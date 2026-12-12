@@ -27,7 +27,7 @@ class CreateAdministrator extends Command
         $password_confirmation = $this->secret('Confirm password', false);
         $validator = Validator::make(compact('name', 'email', 'password', 'password_confirmation'), [
             'name' => 'required|string|max:255', 'email' => 'required|email|max:255|unique:users',
-            'password' => ['required', 'string', 'min:15', 'confirmed', fn (string $attribute, string $value, Closure $fail) => strlen($value) > 72 ? $fail('Use at most 72 bytes.') : null],
+            'password' => ['required', 'string', 'min:12', 'confirmed', fn (string $attribute, string $value, Closure $fail) => strlen($value) > 72 ? $fail('Use at most 72 bytes.') : null],
         ]);
         if ($validator->fails()) {
             $this->error($validator->errors()->first());

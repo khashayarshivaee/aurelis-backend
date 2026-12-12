@@ -6,6 +6,7 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class AuthenticationTest extends TestCase
@@ -125,9 +126,22 @@ class AuthenticationTest extends TestCase
         $this->getJson(self::ME)->assertUnauthorized();
     }
 
-    public function test_first_administrator(): void
+    public function test_administrator_password_shorter_than_twelve_characters_is_rejected(): void
     {
-        $password = bin2hex(random_bytes(15));
+        $password = Str::random(11);
+        $this->artisan('aurelis:create-admin')
+            ->expectsQuestion('Name', 'Test')
+            ->expectsQuestion('Email', 'admin@example.test')
+            ->expectsQuestion('Password', $password)
+            ->expectsQuestion('Confirm password', $password)
+            ->assertFailed();
+
+        $this->assertDatabaseCount('users', 0);
+    }
+
+    public function test_first_administrator_can_use_a_twelve_character_password(): void
+    {
+        $password = Str::random(12);
         $this->artisan('aurelis:create-admin')->expectsQuestion('Name', 'Test')->expectsQuestion('Email', 'admin@example.test')->expectsQuestion('Password', $password)->expectsQuestion('Confirm password', $password)->assertSuccessful();
         $user = User::sole();
         $this->assertTrue($user->can('administrator') && Hash::check($password, $user->password));
