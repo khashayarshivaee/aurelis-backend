@@ -4,10 +4,13 @@ namespace App\Http\Controllers;
 
 use App\Http\Requests\LoginRequest;
 use App\Http\Resources\UserResource;
+use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class AuthController extends Controller
 {
@@ -19,6 +22,25 @@ class AuthController extends Controller
             throw ValidationException::withMessages(['email' => ['The email or password is incorrect.']]);
         }
         $request->session()->regenerate();
+
+        try {
+            // Serialize sign-ins for this account, but keep each session's history independent.
+            $history = DB::transaction(function () use ($request): array {
+                $user = User::query()->lockForUpdate()->findOrFail($request->user()->getKey());
+                $previous = $user->last_login_at;
+                $user->last_login_at = now('UTC')->startOfSecond();
+                $user->saveOrFail();
+
+                return [
+                    'previous_login_at' => $previous?->toISOString(),
+                    'current_login_at' => $user->last_login_at->toISOString(),
+                ];
+            });
+            $request->session()->put('login_history', $history);
+        } catch (Throwable $exception) {
+            $this->logout($request);
+            throw $exception;
+        }
 
         return $this->me($request);
     }

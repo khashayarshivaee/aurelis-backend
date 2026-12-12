@@ -26,6 +26,7 @@ class User extends Authenticatable
     {
         return [
             'is_active' => 'boolean',
+            'last_login_at' => 'immutable_datetime',
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
         ];

@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Middleware\RequireActiveUser;
 use Illuminate\Support\Facades\Route;
 
@@ -11,3 +12,6 @@ Route::prefix('v1/auth')->controller(AuthController::class)->group(function (): 
         Route::post('logout', 'logout');
     });
 });
+
+Route::get('v1/dashboard/overview', DashboardOverviewController::class)
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store']);
