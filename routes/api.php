@@ -21,5 +21,9 @@ Route::prefix('v1/instagram')->controller(InstagramAccountController::class)
     ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store'])
     ->group(function (): void {
         Route::get('status', 'status');
-        Route::post('connect', 'connect')->middleware(['can:administrator', 'throttle:5,1']);
+        Route::middleware(['can:administrator', 'throttle:5,1'])->group(function (): void {
+            Route::post('discover', 'discover');
+            Route::post('connect', 'connect');
+            Route::post('refresh', 'refresh');
+        });
     });

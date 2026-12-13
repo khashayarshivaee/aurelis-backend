@@ -3,14 +3,18 @@
 namespace App\Services\Instagram;
 
 use Illuminate\Support\Facades\Http;
-use Illuminate\Validation\ValidationException;
 use SensitiveParameter;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Throwable;
 
 class MetaClient
 {
-    public function verify(string $userId, #[SensitiveParameter] string $token): string
+    public function facebook(string $path, #[SensitiveParameter] string $token, array $query = []): array
+    {
+        return $this->get('graph.facebook.com', $path, $token, $query);
+    }
+
+    private function get(string $host, string $path, #[SensitiveParameter] string $token, array $query): array
     {
         $version = config('services.instagram.version');
         if (! is_string($version) || ! preg_match('/^v[0-9]+\.[0-9]+$/D', $version)) {
@@ -21,28 +25,71 @@ class MetaClient
             $response = Http::acceptJson()->withToken($token)->withoutRedirecting()
                 ->connectTimeout(max(1, config('services.instagram.connect_timeout')))
                 ->timeout(max(1, config('services.instagram.timeout')))
-                ->get("https://graph.instagram.com/{$version}/me", ['fields' => 'user_id,username']);
+                ->get("https://{$host}/{$version}/{$path}", $query);
         } catch (Throwable) {
             // Do not propagate an HTTP exception with credentials or provider diagnostics.
             throw new HttpException(503, 'Instagram verification is temporarily unavailable.');
         }
 
+        // Never forward Meta's free-text messages, request details or token-bearing responses.
+        $code = $response->json('error.code');
+        $code = is_int($code) ? $code : null;
+        if ($response->status() === 429 || in_array($code, [4, 17, 32, 613], true)) {
+            throw new HttpException(503, 'Instagram is limiting requests. Try again later.');
+        }
         if (in_array($response->status(), [400, 401, 403], true)) {
-            throw ValidationException::withMessages(['account' => 'Instagram could not verify these credentials.']);
+            throw match (true) {
+                $code === 190 && $response->json('error.error_subcode') === 463 => new VerificationFailed('token_expired', 'The Instagram token has expired.', $code),
+                in_array($code, [102, 190], true) => new VerificationFailed('token_rejected', 'Instagram rejected the access token.', $code),
+                $code === 10 || ($code >= 200 && $code < 300) => new VerificationFailed('permission_denied', 'Instagram denied access to the profile.', $code),
+                default => new VerificationFailed('provider_rejected', 'Instagram could not verify these credentials.', $code),
+            };
         }
         if (! $response->successful()) {
             throw new HttpException(503, 'Instagram verification is temporarily unavailable.');
         }
 
-        $id = $response->json('user_id');
-        $username = $response->json('username');
-        if ((! is_string($id) && ! is_int($id)) || ! is_string($username) || ! preg_match('/^[A-Za-z0-9._]{1,30}$/D', $username) || str_contains($username, $token)) {
+        $data = $response->json();
+        if (! is_array($data)) {
+            throw new HttpException(502, 'Invalid Meta response.');
+        }
+
+        return $data;
+    }
+
+    public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook): array
+    {
+        $fields = 'id,username,biography,profile_picture_url,followers_count,follows_count,media_count';
+        $data = $facebook
+            ? $this->facebook($userId, $token, ['fields' => $fields])
+            : $this->get('graph.instagram.com', 'me', $token, ['fields' => 'user_id,'.$fields]);
+        $id = $data[$facebook ? 'id' : 'user_id'] ?? null;
+        $username = $data['username'] ?? null;
+        if ((! is_string($id) && ! is_int($id)) || ! preg_match('/^[1-9][0-9]{0,31}$/D', (string) $id) || (string) $id === $token || ! is_string($username) || ! preg_match('/^[A-Za-z0-9._]{1,30}$/D', $username) || str_contains($username, $token)) {
             throw new HttpException(502, 'Invalid Instagram profile response.');
         }
         if ((string) $id !== $userId) {
-            throw ValidationException::withMessages(['instagram_user_id' => 'This ID does not match the Instagram account.']);
+            $scoped = $data['id'] ?? null;
+            $isScoped = (is_string($scoped) || is_int($scoped)) && (string) $scoped === $userId;
+            throw new VerificationFailed(
+                $isScoped ? 'scoped_id' : 'id_mismatch',
+                'The supplied ID does not match the verified Instagram user ID.',
+                profile: ['instagram_user_id' => (string) $id, 'username' => $username],
+            );
         }
 
-        return $username;
+        $profile = ['username' => $username];
+        foreach (['followers_count', 'follows_count', 'media_count'] as $field) {
+            $value = $data[$field] ?? null;
+            $profile[$field] = is_int($value) && $value >= 0 ? $value : null;
+        }
+        $bio = $data['biography'] ?? null;
+        $profile['biography'] = is_string($bio) && ! str_contains($bio, $token) ? $bio : null;
+        $url = $data['profile_picture_url'] ?? null;
+        $profile['profile_picture_url'] = is_string($url) && ! str_contains($url, $token)
+            && preg_match('~^https://[a-z0-9.-]+\.(?:cdninstagram\.com|fbcdn\.net)/~i', $url)
+            && ! str_contains(strtolower(urldecode($url)), 'access_token') ? $url : null;
+
+        return $profile;
     }
 }

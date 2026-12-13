@@ -64,7 +64,7 @@ class InstagramAccountTest extends TestCase
     {
         $this->administrator();
         $this->postJson(self::CONNECT, ['instagram_user_id' => 'abc', 'access_token' => "bad\nvalue", 'token_expires_at' => '2020-01-01T00:00:00.000Z'])
-            ->assertUnprocessable()->assertJsonValidationErrors(['instagram_user_id', 'access_token', 'token_expires_at']);
+            ->assertUnprocessable()->assertJsonValidationErrors(['instagram_user_id', 'access_token']);
         Http::assertNothingSent();
     }
 
@@ -76,15 +76,18 @@ class InstagramAccountTest extends TestCase
         Http::fake(['graph.instagram.com/*' => Http::response(['user_id' => self::ID, 'username' => 'atelier', 'access_token' => $token])]);
         $this->postJson(self::CONNECT, $this->credentials + ['token_expires_at' => now()->addDay()->format('Y-m-d\TH:i:s.v\Z')])
             ->assertCreated()->assertExactJson(['data' => [
+                'provider' => 'instagram', 'facebook_page_id' => null, 'facebook_page_name' => null, 'biography' => null, 'profile_picture_url' => null, 'followers_count' => null, 'follows_count' => null, 'media_count' => null,
                 'status' => 'connected', 'instagram_user_id' => self::ID, 'username' => 'atelier',
-                'token_expires_at' => now()->addDay()->toISOString(), 'last_synced_at' => now()->toISOString(),
+                'token_expires_at' => null, 'last_synced_at' => now()->toISOString(),
             ]]);
         Http::assertSent(fn (Request $request): bool => $request->method() === 'GET' && str_starts_with($request->url(), 'https://graph.instagram.com/v24.0/me?') && ! str_contains($request->url(), $token) && $request->hasHeader('Authorization', 'Bearer '.$token));
         $this->assertStringNotContainsString($token, DB::table('instagram_accounts')->value('access_token'));
         $account = InstagramAccount::sole();
         $this->assertSame($token, $account->access_token);
         $this->assertArrayNotHasKey('access_token', $account->toArray());
-        $this->travel(2)->days();
+        $this->assertNull($account->token_expires_at);
+        $account->token_expires_at = now()->subDay();
+        $account->save();
         $this->getJson(self::STATUS)->assertOk()->assertJsonPath('data.status', 'expired')->assertJsonMissingPath('data.access_token')->assertDontSee($token);
         Http::assertSentCount(1);
     }
@@ -145,7 +148,50 @@ class InstagramAccountTest extends TestCase
         for ($i = 0; $i < 5; $i++) {
             $this->postJson(self::CONNECT, $this->credentials)->assertUnprocessable();
         }
-        $this->postJson(self::CONNECT,$this->credentials)->assertTooManyRequests();
+        $this->postJson(self::CONNECT, $this->credentials)->assertTooManyRequests();
         Http::assertSentCount(5);
+    }
+
+    public function test_mismatched_ids_require_explicit_confirmation_with_the_canonical_id(): void
+    {
+        $this->administrator();
+        Http::fakeSequence()
+            ->push(['id' => self::ID, 'user_id' => '123456', 'username' => 'atelier'])
+            ->push(['id' => '987654', 'user_id' => '123456', 'username' => 'atelier']);
+        foreach (['scoped_id', 'id_mismatch'] as $reason) {
+            $this->postJson(self::CONNECT, $this->credentials)->assertUnprocessable()
+                ->assertJsonPath('reason', $reason)
+                ->assertJsonPath('verified_profile.instagram_user_id', '123456')
+                ->assertJsonPath('verified_profile.username', 'atelier')
+                ->assertDontSee($this->credentials['access_token']);
+        }
+        $this->assertDatabaseCount('instagram_accounts', 0);
+    }
+
+    public function test_provider_rejections_are_classified_without_returning_the_provider_message(): void
+    {
+        $this->administrator();
+        $secret = $this->credentials['access_token'];
+        $cases = [[190, 463, 'token_expired'], [190, 0, 'token_rejected'], [10, 0, 'permission_denied'], [100, 0, 'provider_rejected']];
+        $sequence = Http::fakeSequence();
+        foreach ($cases as [$code,$subcode]) {
+            $sequence->push(['error' => ['message' => $secret, 'code' => $code, 'error_subcode' => $subcode]], 400);
+        }
+        foreach ($cases as [$code,$subcode,$reason]) {
+            $this->postJson(self::CONNECT, $this->credentials)->assertUnprocessable()
+                ->assertJsonPath('reason', $reason)->assertJsonPath('provider_code', $code)->assertDontSee($secret);
+        }
+    }
+
+    public function test_reconnection_clears_legacy_expiry_and_ignores_client_dates(): void
+    {
+        $this->administrator();
+        Http::fake(['*' => Http::response(['user_id' => self::ID, 'username' => 'atelier'])]);
+        $this->postJson(self::CONNECT, $this->credentials)->assertCreated();
+        $account = InstagramAccount::sole();
+        $account->token_expires_at = now()->subDay();
+        $account->save();
+        $this->postJson(self::CONNECT, $this->credentials + ['token_expires_at' => 'invalid'])
+            ->assertOk()->assertJsonPath('data.token_expires_at', null)->assertJsonPath('data.status', 'connected');
     }
 }
