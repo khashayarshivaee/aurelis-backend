@@ -14,6 +14,12 @@ return [
     |
     */
 
+    'instagram' => [
+        'version' => env('INSTAGRAM_API_VERSION', 'v24.0'),
+        'connect_timeout' => (int) env('INSTAGRAM_CONNECT_TIMEOUT', 3),
+        'timeout' => (int) env('INSTAGRAM_TIMEOUT', 10),
+    ],
+
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),
     ],

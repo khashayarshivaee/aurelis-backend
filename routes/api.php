@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardOverviewController;
+use App\Http\Controllers\InstagramAccountController;
 use App\Http\Middleware\RequireActiveUser;
 use Illuminate\Support\Facades\Route;
 
@@ -15,3 +16,10 @@ Route::prefix('v1/auth')->controller(AuthController::class)->group(function (): 
 
 Route::get('v1/dashboard/overview', DashboardOverviewController::class)
     ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store']);
+
+Route::prefix('v1/instagram')->controller(InstagramAccountController::class)
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store'])
+    ->group(function (): void {
+        Route::get('status', 'status');
+        Route::post('connect', 'connect')->middleware(['can:administrator', 'throttle:5,1']);
+    });
