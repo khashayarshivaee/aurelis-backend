@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\Instagram\AssetLinks;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -16,7 +17,7 @@ class InstagramAccountResource extends JsonResource
             'facebook_page_id' => $account?->facebook_page_id,
             'facebook_page_name' => $account?->facebook_page_name,
             'biography' => $account?->biography,
-            'profile_picture_url' => $account?->profile_picture_url,
+            'profile_picture_url' => AssetLinks::profile($account),
             'followers_count' => $account?->followers_count,
             'follows_count' => $account?->follows_count,
             'media_count' => $account?->media_count,

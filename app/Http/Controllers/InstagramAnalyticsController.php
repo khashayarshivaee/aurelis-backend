@@ -10,6 +10,7 @@ use App\Models\InstagramFollowerSnapshot;
 use App\Models\InstagramMedia;
 use App\Models\InstagramMediaInsight;
 use App\Services\Instagram\AnalyticsSync;
+use App\Services\Instagram\AssetLinks;
 use App\Services\Instagram\InsightRegistry;
 use App\Services\Instagram\InsightStore;
 use Carbon\CarbonImmutable;
@@ -80,7 +81,7 @@ class InstagramAnalyticsController extends Controller
     {
         $metrics = InsightRegistry::media($media->kind);
 
-        return $media->only(['media_id', 'kind', 'published_at', 'thumbnail_url', 'media_url', 'media_type', 'permalink']) +
+        return AssetLinks::media($media) + $media->only(['media_id', 'kind', 'published_at', 'media_type', 'permalink']) +
             ['aggregation' => 'lifetime', 'metrics' => ($insight?->only($metrics) ?? []) + array_fill_keys($metrics, null),
                 'observations' => $insight?->observations ?? [], 'synced_at' => $insight?->synced_at];
     }

@@ -15,6 +15,8 @@ return [
     */
 
     'instagram' => [
+        'proxy_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS', 24),
+        'proxy_user_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS_PER_USER', 12),
         'version' => env('INSTAGRAM_API_VERSION', 'v24.0'),
         'connect_timeout' => (int) env('INSTAGRAM_CONNECT_TIMEOUT', 3),
         'timeout' => (int) env('INSTAGRAM_TIMEOUT', 10),

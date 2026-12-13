@@ -88,7 +88,7 @@ class FacebookLoginTest extends TestCase
                 ->push(['id' => '456', 'username' => 'newname', 'followers_count' => 4])]);
         $this->postJson(self::API.'connect', $this->input)->assertCreated()->assertJsonPath('data.followers_count', 3)
             ->assertJsonPath('data.follows_count', 0)->assertJsonPath('data.media_count', 1)->assertJsonPath('data.biography', 'Design')
-            ->assertJsonPath('data.profile_picture_url', 'https://scontent.cdninstagram.com/photo')->assertJsonPath('data.provider', 'facebook')
+            ->assertJsonPath('data.profile_picture_url', fn ($url) => str_starts_with($url, '/api/v1/instagram/assets/facebook/456/profile/'))->assertDontSee('cdninstagram.com')->assertJsonPath('data.provider', 'facebook')
             ->assertJsonPath('data.token_expires_at', null)->assertDontSee($this->input['access_token'])->assertDontSee($this->page['access_token']);
     }
 

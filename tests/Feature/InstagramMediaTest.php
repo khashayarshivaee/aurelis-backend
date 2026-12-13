@@ -181,7 +181,7 @@ class InstagramMediaTest extends TestCase
         $this->sync();
         $this->sync();
         $this->getJson(self::API.'/9007199254740993')->assertJsonCount(2, 'data.children')
-            ->assertJsonPath('data.children.0.media_url', 'https://scontent.fbcdn.net/example.jpg');
+            ->assertJsonPath('data.children.0.media_url', fn ($url) => str_contains($url, '/children/123/original/'))->assertDontSee('fbcdn.net');
         $this->assertDatabaseCount('instagram_media', 1);
     }
 }
