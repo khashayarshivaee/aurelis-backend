@@ -3,6 +3,7 @@
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Controllers\InstagramAccountController;
+use App\Http\Controllers\InstagramAnalyticsController;
 use App\Http\Controllers\InstagramMediaController;
 use App\Http\Middleware\RequireActiveUser;
 use Illuminate\Support\Facades\Route;
@@ -36,4 +37,15 @@ Route::prefix('v1/instagram/media')->controller(InstagramMediaController::class)
         Route::get('sync-status', 'status');
         Route::post('sync', 'sync')->middleware(['can:administrator', 'throttle:5,1,media-sync']);
         Route::get('{media}', 'show')->where('media', '[1-9][0-9]{0,31}');
+    });
+
+Route::prefix('v1/instagram/analytics')->controller(InstagramAnalyticsController::class)
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store'])
+    ->group(function (): void {
+        Route::get('overview', 'overview');
+        Route::get('audience', 'audience');
+        Route::get('content', 'content');
+        Route::get('media/{media}', 'media')->where('media', '[1-9][0-9]{0,31}');
+        Route::get('sync-status', 'status');
+        Route::post('sync', 'sync')->middleware(['can:administrator', 'throttle:3,1,analytics-sync']);
     });

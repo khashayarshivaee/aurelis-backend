@@ -25,7 +25,7 @@ class MetaClient
         try {
             $response = Http::acceptJson()->withToken($token)->withoutRedirecting()
                 ->connectTimeout(max(1, config('services.instagram.connect_timeout')))
-                ->timeout(max(1, config('services.instagram.timeout')))
+                ->timeout(str_ends_with($path, '/insights') ? min(30, max(1, config('services.instagram.timeout'))) : max(1, config('services.instagram.timeout')))
                 ->get("https://{$host}/{$version}/{$path}", $query);
         } catch (Throwable) {
             // Do not propagate an HTTP exception with credentials or provider diagnostics.
@@ -35,7 +35,7 @@ class MetaClient
         // Never forward Meta's free-text messages, request details or token-bearing responses.
         $code = $response->json('error.code');
         $code = is_int($code) ? $code : null;
-        if ($response->status() === 429 || in_array($code, [4, 17, 32, 613], true)) {
+        if ($response->status() === 429 || in_array($code, [4, 17, 32, 613, 80002], true)) {
             throw new HttpException(503, 'Instagram is limiting requests. Try again later.', headers: ['Retry-After' => '60']);
         }
         if (in_array($response->status(), [400, 401, 403], true)) {
@@ -93,6 +93,25 @@ class MetaClient
             $seen[$cursor] = true;
             $query['after'] = $cursor;
         } while (true);
+    }
+
+    public function insights(InstagramAccount $account, string $id, array $query): array
+    {
+        if (! preg_match('/^[1-9][0-9]{0,31}$/D', $id)) {
+            throw new HttpException(422, 'Invalid Insights identifier.');
+        }
+        $host = match ($account->provider) {
+            'instagram' => 'graph.instagram.com',
+            'facebook' => 'graph.facebook.com',
+            default => throw new HttpException(422, 'Invalid provider.'),
+        };
+        // Queries cover one bounded window. Meta's previous/next URLs often refer to adjacent windows.
+        $result = $this->get($host, $id.'/insights', $account->access_token, $query);
+        if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
+            throw new HttpException(502, 'Invalid Insights response.');
+        }
+
+        return $result['data'];
     }
 
     public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook): array

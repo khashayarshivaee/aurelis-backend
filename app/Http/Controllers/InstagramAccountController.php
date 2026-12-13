@@ -50,6 +50,7 @@ class InstagramAccountController extends Controller
             $account->forceFill($profile);
             if ($account->provider !== $provider || $account->instagram_user_id !== $id) {
                 $account->media_synced_at = null;
+                $account->analytics_synced_at = null;
             }
             $account->provider = $provider;
             $account->facebook_page_id = $page['facebook_page_id'] ?? null;

@@ -18,6 +18,7 @@ class InstagramAccount extends Model
         return [
             'access_token' => 'encrypted',
             'token_expires_at' => 'immutable_datetime',
+            'analytics_synced_at' => 'immutable_datetime',
             'media_synced_at' => 'immutable_datetime',
             'last_synced_at' => 'immutable_datetime',
         ];
