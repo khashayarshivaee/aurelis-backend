@@ -48,6 +48,9 @@ class InstagramAccountController extends Controller
             $profile = $this->client->profile($id, $token, $provider === 'facebook');
             $account = InstagramAccount::firstOrNew(['slot' => InstagramAccount::SLOT]);
             $account->forceFill($profile);
+            if ($account->provider !== $provider || $account->instagram_user_id !== $id) {
+                $account->media_synced_at = null;
+            }
             $account->provider = $provider;
             $account->facebook_page_id = $page['facebook_page_id'] ?? null;
             $account->facebook_page_name = $page['facebook_page_name'] ?? null;

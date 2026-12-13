@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 #[Fillable(['slot'])]
 #[Hidden(['access_token'])]
@@ -17,8 +18,14 @@ class InstagramAccount extends Model
         return [
             'access_token' => 'encrypted',
             'token_expires_at' => 'immutable_datetime',
+            'media_synced_at' => 'immutable_datetime',
             'last_synced_at' => 'immutable_datetime',
         ];
+    }
+
+    public function media(): HasMany
+    {
+        return $this->hasMany(InstagramMedia::class)->where('instagram_user_id', $this->instagram_user_id)->where('provider', $this->provider);
     }
 
     public function connectionStatus(): string

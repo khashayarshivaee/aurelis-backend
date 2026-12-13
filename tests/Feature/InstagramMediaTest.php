@@ -1,0 +1,187 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Jobs\SyncInstagramMedia;
+use App\Models\InstagramAccount;
+use App\Models\InstagramMedia;
+use App\Models\InstagramMediaChild;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+class InstagramMediaTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const API = '/api/v1/instagram/media';
+
+    private InstagramAccount $account;
+
+    private string $token;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Http::preventStrayRequests();
+        config(['sanctum.stateful' => ['localhost:4200'], 'services.instagram.version' => 'v24.0', 'queue.default' => 'sync']);
+        $this->withHeader('Origin', 'http://localhost:4200');
+        $this->token = Str::random(50);
+        $this->account = new InstagramAccount;
+        $this->account->forceFill(['slot' => 'primary', 'instagram_user_id' => '123', 'provider' => 'facebook', 'username' => 'studio', 'access_token' => $this->token, 'status' => 'connected'])->save();
+    }
+
+    private function admin(): void
+    {
+        $this->actingAs(User::factory()->create(['role' => 'administrator']));
+    }
+
+    private function sync(string $state = 'success', string $mode = 'full'): void
+    {
+        $this->postJson(self::API.'/sync', ['mode' => $mode])->assertAccepted()->assertJsonPath('data.state', $state)->assertDontSee($this->token);
+    }
+
+    public function test_cursor_traversal_carousels_metadata_and_confidentiality(): void
+    {
+        $this->admin();
+        $paging = ['next' => 'https://example.invalid/?access_token='.$this->token, 'cursors' => ['after' => 'safe']];
+        Http::fakeSequence()->push(['data' => [
+            ['id' => '100', 'media_type' => 'CAROUSEL_ALBUM', 'timestamp' => '2025-11-02T03:00:00+0300', 'caption' => 'Gold', 'like_count' => 0],
+        ], 'paging' => $paging])->push(['data' => [['id' => '101', 'media_type' => 'IMAGE', 'media_url' => 'https://a.cdninstagram.com/p']], 'paging' => $paging])
+            ->push(['data' => [['id' => '102', 'media_type' => 'VIDEO']]])
+            ->push(['data' => [['id' => '200', 'media_type' => 'VIDEO', 'media_product_type' => 'REELS', 'caption' => $this->token, 'thumbnail_url' => 'https://example.invalid/test', 'media_url' => 'https://a.fbcdn.net/?access_token='.$this->token]]]);
+        $this->sync();
+        $this->getJson(self::API.'/100')->assertOk()->assertJsonPath('data.children.1.media_id', '102')->assertJsonPath('data.kind', 'carousel')
+            ->assertJsonPath('data.published_at', '2025-11-02T00:00:00.000000Z')->assertJsonPath('data.like_count', 0)->assertJsonPath('data.comments_count', null);
+        $this->getJson(self::API.'/200')->assertJsonPath('data.kind', 'reel')->assertJsonPath('data.thumbnail_url', null)->assertJsonPath('data.media_url', null)->assertDontSee($this->token);
+        foreach (Http::recorded() as $i => [$req]) {
+            $this->assertSame('GET', $req->method());
+            $this->assertTrue($req->hasHeader('Authorization', 'Bearer '.$this->token));
+            $this->assertStringStartsWith('https://graph.facebook.com/v24.0/'.(in_array($i, [1, 2]) ? '100/children' : '123/media').'?', $req->url());
+            $this->assertStringNotContainsString($this->token, $req->url());
+            $this->assertSame($i > 1, str_contains($req->url(), 'after=safe'));
+        }
+        $this->assertSame(2, InstagramMediaChild::count());
+    }
+
+    public function test_instagram_login_incremental_and_full_sync_do_not_duplicate_or_delete(): void
+    {
+        $this->admin();
+        $this->account->provider = 'instagram';
+        $this->account->save();
+        $a = ['id' => '12', 'media_type' => 'IMAGE'];
+        $b = ['id' => '13', 'media_type' => 'VIDEO'];
+        Http::fake(['https://graph.instagram.com/v24.0/me/media*' => Http::sequence()
+            ->push(['data' => [$a, $a]])->push(['data' => [$b, $a + ['caption' => 'ignored']]])->push(['data' => [$a + ['caption' => 'updated']]])]);
+        $this->sync();
+        $this->sync('success', 'incremental');
+        $this->getJson(self::API.'/12')->assertJsonPath('data.caption', null);
+        $this->sync();
+        $this->getJson(self::API.'/12')->assertJsonPath('data.caption', 'updated');
+        $this->getJson(self::API.'/13')->assertJsonPath('data.kind', 'video');
+        $this->assertSame(2, InstagramMedia::count());
+    }
+
+    public function test_guest_staff_and_replaced_account_isolation(): void
+    {
+        $this->getJson(self::API)->assertUnauthorized();
+        $this->postJson(self::API.'/sync')->assertUnauthorized();
+        $this->admin();
+        Http::fakeSequence()->push(['data' => [['id' => '12', 'caption' => 'Private']]]);
+        $this->sync();
+        $this->actingAs(User::factory()->create());
+        $this->getJson(self::API.'/12')->assertOk();
+        $this->postJson(self::API.'/sync')->assertForbidden();
+        $this->account->instagram_user_id = '456';
+        $this->account->save();
+        $this->getJson(self::API)->assertJsonCount(0, 'data')->assertDontSee('Private');
+        $this->getJson(self::API.'/12')->assertNotFound();
+        $this->getJson(self::API.'/bad')->assertNotFound();
+        $this->getJson(self::API.'/sync-status')->assertJsonPath('data.total', 0);
+    }
+
+    public function test_database_filters_sorting_and_pagination(): void
+    {
+        $this->admin();
+        $rows = [];
+        foreach (range(1, 14) as $i) {
+            $rows[] = ['id' => (string) $i, 'timestamp' => sprintf('2026-01-%02dT12:00:00Z', $i), 'caption' => $i === 2 ? 'Gold ring' : 'Silver', 'media_type' => $i === 3 ? 'VIDEO' : 'IMAGE'];
+        }
+        Http::fakeSequence()->push(['data' => $rows]);
+        $this->sync();
+        $this->getJson(self::API.'?page=2')->assertJsonCount(2, 'data')->assertJsonPath('data.0.media_id', '2');
+        $this->getJson(self::API.'?from=2026-01-02&to=2026-01-04&sort=oldest&type=image')->assertJsonCount(2, 'data')->assertJsonPath('data.0.media_id', '2');
+        $this->getJson(self::API.'?search=ring')->assertJsonCount(1, 'data');
+        $this->getJson(self::API.'?sort=bad')->assertUnprocessable();
+    }
+
+    public function test_partial_error_rate_limit_and_expiry_preserve_last_commit(): void
+    {
+        $this->admin();
+        Http::fakeSequence()->push(['data' => [['id' => '123', 'caption' => 'original']]])
+            ->push(['data' => [['id' => '123', 'caption' => 'changed']], 'paging' => ['next' => 'url', 'cursors' => ['after' => 'abc']]])
+            ->push([], 503)->push([], 429)->push(['error' => ['code' => 190, 'error_subcode' => 463, 'message' => $this->token]], 400);
+        $this->sync();
+        $last = $this->account->refresh()->media_synced_at;
+        $this->travel(2)->minutes();
+        $this->sync('failed');
+        $this->getJson(self::API.'/sync-status')->assertJsonPath('data.processed', 1);
+        $this->sync('rate_limited');
+        $this->sync('expired');
+        $this->assertSame('expired', $this->account->refresh()->status);
+        $this->assertTrue($last->equalTo($this->account->media_synced_at));
+        $this->assertSame('original', InstagramMedia::sole()->caption);
+    }
+
+    public function test_bad_cursor_and_invalid_media_id_are_rejected(): void
+    {
+        $this->admin();
+        Http::fakeSequence()->push(['data' => [], 'paging' => ['next' => 'url', 'cursors' => ['after' => '../bad']]])->push(['data' => [['id' => '../bad']]])->push(['error' => ['code' => 190]], 400);
+        $this->sync('failed');
+        $this->sync('failed');
+        $this->sync('revoked');
+        $this->assertSame(0, InstagramMedia::count());
+    }
+
+    public function test_overlapping_sync_is_blocked_and_job_contains_no_credentials(): void
+    {
+        $this->admin();
+        Queue::fake();
+        $this->sync('queued');
+        $this->postJson(self::API.'/sync')->assertConflict();
+        Queue::assertPushed(SyncInstagramMedia::class, fn ($job) => ! str_contains(serialize($job), $this->token));
+        Http::assertNothingSent();
+    }
+
+    public function test_reconnecting_while_importing_cannot_write_old_posts_to_new_account(): void
+    {
+        $this->admin();
+        Http::fake(function () {
+            $this->account->instagram_user_id = '456';
+            $this->account->access_token = Str::random(50);
+            $this->account->save();
+
+            return Http::response(['data' => [['id' => '123', 'caption' => 'other account']]]);
+        });
+        $this->sync('idle');
+        $this->assertDatabaseCount('instagram_media', 0);
+        $this->assertNull($this->account->refresh()->media_synced_at);
+    }
+
+    public function test_carousel_refresh_is_idempotent_and_incomplete_results_do_not_delete_children(): void
+    {
+        $this->admin();
+        $album = ['id' => '9007199254740993', 'media_type' => 'CAROUSEL_ALBUM'];
+        $first = ['id' => '123', 'media_type' => 'IMAGE'];
+        Http::fakeSequence()->push(['data' => [$album]])->push(['data' => [$first, ['id' => '456', 'media_type' => 'VIDEO']]])
+            ->push(['data' => [$album]])->push(['data' => [$first + ['media_url' => 'https://scontent.fbcdn.net/example.jpg']]]);
+        $this->sync();
+        $this->sync();
+        $this->getJson(self::API.'/9007199254740993')->assertJsonCount(2, 'data.children')
+            ->assertJsonPath('data.children.0.media_url', 'https://scontent.fbcdn.net/example.jpg');
+        $this->assertDatabaseCount('instagram_media', 1);
+    }
+}

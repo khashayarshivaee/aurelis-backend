@@ -2,6 +2,7 @@
 
 namespace App\Services\Instagram;
 
+use App\Models\InstagramAccount;
 use Illuminate\Support\Facades\Http;
 use SensitiveParameter;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -35,7 +36,7 @@ class MetaClient
         $code = $response->json('error.code');
         $code = is_int($code) ? $code : null;
         if ($response->status() === 429 || in_array($code, [4, 17, 32, 613], true)) {
-            throw new HttpException(503, 'Instagram is limiting requests. Try again later.');
+            throw new HttpException(503, 'Instagram is limiting requests. Try again later.', headers: ['Retry-After' => '60']);
         }
         if (in_array($response->status(), [400, 401, 403], true)) {
             throw match (true) {
@@ -55,6 +56,43 @@ class MetaClient
         }
 
         return $data;
+    }
+
+    /** @return \Generator<int, array> */
+    public function mediaPages(InstagramAccount $account, ?string $album = null): \Generator
+    {
+        if (! in_array($account->provider, ['facebook', 'instagram'], true)) {
+            throw new HttpException(422, 'Unknown Instagram login method.');
+        }
+        $facebook = $account->provider === 'facebook';
+        $id = $album ?? $account->instagram_user_id;
+        if (! preg_match('/^[1-9][0-9]{0,31}$/D', $id)) {
+            throw new HttpException(502, 'Invalid media identity.');
+        }
+        $path = $album !== null ? "$id/children" : ($facebook ? "$id/media" : 'me/media');
+        $fields = 'id,media_type,media_url,thumbnail_url';
+        if ($album === null) {
+            $fields .= ',media_product_type,caption,permalink,timestamp,like_count,comments_count';
+        }
+        $query = ['fields' => $fields, 'limit' => 50];
+        $seen = [];
+        do {
+            $result = $this->get($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, $account->access_token, $query);
+            if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
+                throw new HttpException(502, 'Invalid media response.');
+            }
+            yield $result['data'];
+            if (empty($result['paging']['next'])) {
+                return;
+            }
+            $cursor = $result['paging']['cursors']['after'] ?? null;
+            if (! is_string($cursor) || ! preg_match('/^[a-zA-Z0-9._~+\/=-]{1,2048}$/D', $cursor)
+                || str_contains($cursor, '..') || isset($seen[$cursor]) || str_contains($cursor, $account->access_token)) {
+                throw new HttpException(502, 'Invalid media cursor.');
+            }
+            $seen[$cursor] = true;
+            $query['after'] = $cursor;
+        } while (true);
     }
 
     public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook): array
