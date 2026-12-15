@@ -54,13 +54,20 @@ final class Publisher
         try {
             $this->advance($p, $a);
         } catch (Throwable $e) {
+            $storyRejected = $a->provider === 'facebook' && $p->type === 'story' && $e instanceof VerificationFailed
+                && in_array($e->reason, ['permission_denied', 'provider_rejected'], true);
             if ($p->publish_requested_at) {
-                $this->review($p);
+                $this->review($p, $storyRejected);
 
                 return;
             }
             if ($e instanceof HttpException && $e->getStatusCode() === 422) {
                 $this->fail($p, $e->getMessage());
+
+                return;
+            }
+            if ($storyRejected) {
+                $this->fail($p, 'Instagram rejected this Story. Check Business account eligibility, publishing permissions and the original media.');
 
                 return;
             }
@@ -176,13 +183,16 @@ final class Publisher
         PublishInstagram::dispatch($p->id)->delay($p->next_step_at);
     }
 
-    private function review(InstagramPublication $p): void
+    private function review(InstagramPublication $p, bool $storyRejected = false): void
     {
         $p->refresh();
         if ($p->status === 'published') {
             return;
         }
-        $this->fail($p, 'Check Instagram before taking any action. Publication could have succeeded.', 'needs_review');
+        $message = $storyRejected
+            ? 'Instagram rejected the Story request. Check Instagram for publication before taking any action. Verify Business account eligibility and publishing permissions.'
+            : 'Check Instagram before taking any action. Publication could have succeeded.';
+        $this->fail($p, $message, 'needs_review');
     }
 
     private function fail(InstagramPublication $p, string $message, string $status = 'failed'): void

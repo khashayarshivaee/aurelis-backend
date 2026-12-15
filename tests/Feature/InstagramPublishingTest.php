@@ -44,6 +44,10 @@ class InstagramPublishingTest extends TestCase
 
     private bool $rejectMedia = false;
 
+    private bool $rejectPublish = false;
+
+    private bool $expired = false;
+
     private bool $ambiguous = false;
 
     private bool $transient = false;
@@ -72,11 +76,17 @@ class InstagramPublishingTest extends TestCase
         $this->account->forceFill(['slot' => 'primary', 'provider' => 'facebook', 'publishing_token' => Str::random(50), 'instagram_user_id' => '123', 'username' => 'studio', 'status' => 'connected', 'access_token' => Str::random(50)])->save();
         Http::fake(function ($request) {
             $path = parse_url($request->url(), PHP_URL_PATH);
+            if ($this->expired) {
+                return Http::response(['error' => ['code' => 190, 'error_subcode' => 463]], 400);
+            }
             if ($this->transient) {
                 return Http::response([], 503);
             }
             if (str_ends_with($path, '/media_publish')) {
                 $this->publishes++;
+                if ($this->rejectPublish) {
+                    return Http::response(['error' => ['code' => 10, 'message' => 'private diagnostics']], 403);
+                }
                 if ($this->ambiguous) {
                     throw new \RuntimeException('private upstream error');
                 }
@@ -270,7 +280,7 @@ class InstagramPublishingTest extends TestCase
     public function test_facebook_capabilities_use_supported_fields_and_existing_user_token(): void
     {
         $this->actingAs($this->admin)->getJson(self::BASE.'capabilities')->assertOk()
-            ->assertJsonPath('data.types', ['post', 'reel', 'carousel'])
+            ->assertJsonPath('data.types', ['post', 'reel', 'carousel', 'story'])
             ->assertJsonPath('data.used', 0)->assertJsonPath('data.total', 7)
             ->assertDontSee($this->account->publishing_token);
         Http::assertSentCount(2);
@@ -280,19 +290,67 @@ class InstagramPublishingTest extends TestCase
                 && $r['fields'] === $fields
                 && $r->hasHeader('Authorization', 'Bearer '.$this->account->publishing_token));
         }
-        $this->postJson(self::BASE.'posts', ['type' => 'story', 'identity' => 'facebook:123:0'])->assertUnprocessable();
+        $this->postJson(self::BASE.'posts', ['type' => 'story', 'identity' => 'facebook:123:1'])->assertConflict();
         $this->assertDatabaseCount('instagram_publications', 0);
     }
 
-    public function test_queued_facebook_story_requires_verified_business_status(): void
+    #[TestWith(['jpg'])]
+    #[TestWith(['mp4'])]
+    #[TestWith(['mov'])]
+    public function test_facebook_scheduled_story_delivers_original_once(string $extension): void
     {
-        $queued = $this->action($this->upload($this->draft('reel'), true), 'publish');
-        // Simulate a Story queued before the capability check changed.
-        InstagramPublication::whereKey($queued['id'])->update(['type' => 'story']);
-
-        $this->assertSame('failed', $this->step()->status);
+        $image = $extension === 'jpg';
+        if ($image) {
+            $file = UploadedFile::fake()->image('photo.jpg', 720, 1280);
+        } else {
+            Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'video']]]))]);
+            $file = UploadedFile::fake()->createWithContent("clip.$extension", file_get_contents(base_path("tests/Fixtures/sample.$extension")));
+        }
+        $hash = hash_file('sha256', $file->getPathname());
+        $draft = $this->action($this->draft('story'), 'upload', ['file' => $file]);
+        $this->assertNull($draft['caption']);
+        $this->action($draft, 'schedule', ['scheduled_at' => now('Asia/Dubai')->addMinutes(2)->format('Y-m-d\TH:i')]);
+        $this->assertSame('scheduled', $this->step()->status);
         $this->assertSame(0, $this->created);
-        $this->assertSame(0, $this->publishes);
+        $this->assertSame('501', $this->step()->container_id);
+        Http::assertSent(fn ($r) => $r->url() === 'https://graph.facebook.com/v24.0/123/media'
+            && $r->hasHeader('Authorization', 'Bearer '.$this->account->publishing_token)
+            && $r['media_type'] === 'STORIES' && ! isset($r['caption'])
+            && $r[$image ? 'image_url' : 'video_url'] === $this->delivery);
+        $delivery = $this->get($this->delivery)->assertOk();
+        $this->assertSame($hash, hash_file('sha256', $delivery->baseResponse->getFile()->getPathname()));
+        $this->assertSame('published', $this->step()->status);
+        $this->step();
+        $this->assertSame(1, $this->created);
+        $this->assertSame(1, $this->publishes);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_facebook_story_rejection_is_sanitized_and_preserves_final_request_boundary(bool $final): void
+    {
+        $this->action($this->upload($this->draft('story')), 'publish');
+        $this->rejectMedia = ! $final;
+        $this->rejectPublish = $final;
+        if ($final) {
+            $this->step();
+        }
+        $story = $this->step();
+        $this->assertSame($final ? 'needs_review' : 'failed', $story->status);
+        $this->getJson(self::BASE.'posts/'.$story->id)->assertOk()->assertSee('Business account eligibility')
+            ->assertDontSee('private diagnostics')->assertDontSee($this->account->publishing_token);
+        $this->step();
+        $this->assertSame($final ? 1 : 0, $this->publishes);
+        $this->getJson(self::BASE.'capabilities')->assertOk()->assertJsonPath('data.types', ['post', 'reel', 'carousel', 'story']);
+    }
+
+    public function test_expired_facebook_publishing_token_blocks_queued_story(): void
+    {
+        $this->action($this->upload($this->draft('story')), 'publish');
+        $this->expired = true;
+        $this->getJson(self::BASE.'capabilities')->assertUnprocessable();
+        $this->assertSame('failed', $this->step()->status);
+        Http::assertNotSent(fn ($r) => $r->method() === 'POST');
     }
 
     public function test_facebook_rejects_mismatched_identity_before_quota(): void
@@ -360,6 +418,7 @@ class InstagramPublishingTest extends TestCase
         $this->account->save();
         $this->actingAs($this->admin)->getJson(self::BASE.'capabilities')->assertUnprocessable();
         $this->postJson(self::BASE.'posts', ['identity' => 'facebook:123:0', 'type' => 'post'])->assertUnprocessable();
+        $this->postJson(self::BASE.'posts', ['identity' => 'facebook:123:0', 'type' => 'story'])->assertUnprocessable();
         Http::assertNothingSent();
     }
 

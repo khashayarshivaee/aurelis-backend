@@ -25,8 +25,8 @@ final class PublishingApi
                 abort_unless($a->publishing_token, 422, 'Reconnect Facebook with instagram_content_publish access.');
                 $profile = $this->client->publishing($a, $id, ['fields' => 'id,username']);
                 abort_unless((string) ($profile['id'] ?? '') === $id && is_string($profile['username'] ?? null) && trim($profile['username']) !== '', 422, 'Verify the connected professional account.');
-                // Facebook's IG User fields do not establish Business eligibility for Stories.
-                $canPublishStories = false;
+                // Facebook Login does not expose account_type here. Meta enforces Story eligibility.
+                $canPublishStories = true;
             } else {
                 $profile = $this->client->publishing($a, 'me', ['fields' => 'user_id,account_type']);
                 $type = $profile['account_type'] ?? null;
