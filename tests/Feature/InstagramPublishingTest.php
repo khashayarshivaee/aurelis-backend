@@ -112,9 +112,10 @@ class InstagramPublishingTest extends TestCase
         return $this->action($p, 'upload', ['file' => $file]);
     }
 
-    private function step(int $id = 1, int $seconds = 61): InstagramPublication
+    private function step(int $seconds = 61): InstagramPublication
     {
         $this->travel($seconds)->seconds();
+        $id = InstagramPublication::sole()->id;
         (new PublishInstagram($id))->handle(app(Publisher::class));
 
         return InstagramPublication::findOrFail($id);
@@ -127,31 +128,32 @@ class InstagramPublishingTest extends TestCase
         $this->postJson(self::BASE.'posts')->assertForbidden();
         $this->getJson(self::BASE.'capabilities')->assertForbidden();
         $p = $this->upload($this->draft());
-        $this->getJson(self::BASE.'posts/1')->assertJsonCount(2, 'data.events')->assertDontSee('path');
-        $this->get(self::BASE.'assets/1')->assertOk();
+        $this->getJson(self::BASE.'posts/'.$p['id'])->assertJsonCount(2, 'data.events')->assertDontSee('path');
+        $this->get(self::BASE.'assets/'.$p['assets'][0]['id'])->assertOk();
         $this->account->instagram_user_id = '345';
         $this->account->save();
-        $this->getJson(self::BASE.'posts/1')->assertNotFound();
-        $this->getJson(self::BASE.'assets/1')->assertNotFound();
-        $this->postJson(self::BASE.'posts/1/publish', $p)->assertNotFound();
+        $this->getJson(self::BASE.'posts/'.$p['id'])->assertNotFound();
+        $this->getJson(self::BASE.'assets/'.$p['assets'][0]['id'])->assertNotFound();
+        $this->postJson(self::BASE.'posts/'.$p['id'].'/publish', $p)->assertNotFound();
     }
 
     public function test_uploads_order_validation_and_deletion(): void
     {
         $p = $this->draft('carousel');
         foreach ([UploadedFile::fake()->create('bad.php', 1, 'application/x-php'), UploadedFile::fake()->image('tiny.jpg', 8, 8), UploadedFile::fake()->image('wide.jpg', 900, 120)] as $file) {
-            $this->postJson(self::BASE.'posts/1/upload', ['revision' => 1, 'file' => $file])->assertUnprocessable();
+            $this->postJson(self::BASE.'posts/'.$p['id'].'/upload', ['revision' => 1, 'file' => $file])->assertUnprocessable();
         }
         $p = $this->upload($this->upload($p));
-        $p = $this->action($p, 'order', ['ids' => [2, 1]]);
-        $this->assertSame(2, $p['assets'][0]['id']);
+        [$first, $second] = array_column($p['assets'], 'id');
+        $p = $this->action($p, 'order', ['ids' => [$second, $first]]);
+        $this->assertSame($second, $p['assets'][0]['id']);
         $this->assertCount(2, Storage::disk('publishing')->files());
-        $p = $this->action($p, 'remove', ['asset_id' => 1]);
+        $p = $this->action($p, 'remove', ['asset_id' => $first]);
         $this->assertCount(1, $p['assets']);
         $p = $this->action($p, 'save', ['caption' => 'Edited']);
         $this->assertSame('Edited', $p['caption']);
         $this->action($p, 'delete');
-        $this->getJson(self::BASE.'posts/1')->assertNotFound();
+        $this->getJson(self::BASE.'posts/'.$p['id'])->assertNotFound();
         $this->travel(8)->days();
         app(Uploads::class)->cleanup();
         $this->assertCount(0, Storage::disk('publishing')->files());
@@ -164,7 +166,7 @@ class InstagramPublishingTest extends TestCase
         $p = $this->action($draft, 'schedule', ['scheduled_at' => $date->format('Y-m-d\TH:i')]);
         $this->assertSame($date->copy()->utc()->toISOString(), $p['scheduled_at']);
         $this->getJson(self::BASE.'posts?from='.$date->toDateString().'&to='.$date->copy()->addDay()->toDateString())->assertJsonCount(1, 'data');
-        $this->postJson(self::BASE.'posts/1/publish', $draft)->assertConflict();
+        $this->postJson(self::BASE.'posts/'.$p['id'].'/publish', $draft)->assertConflict();
         $this->step();
         $this->assertSame(0, $this->created);
         $this->action($p, 'cancel');
@@ -179,7 +181,7 @@ class InstagramPublishingTest extends TestCase
         $this->travel(2)->minutes();
         PublishInstagram::recover();
         Queue::assertPushed(PublishInstagram::class);
-        $lock = Cache::lock('publish:1', 130);
+        $lock = Cache::lock('publish:'.InstagramPublication::sole()->id, 130);
         $lock->get();
         $this->assertSame('scheduled', $this->step()->status);
         $lock->release();
@@ -228,7 +230,7 @@ class InstagramPublishingTest extends TestCase
         $this->step();
         $this->assertSame(1, $this->publishes);
         $this->assertStringNotContainsString('private', $p->error);
-        $this->postJson(self::BASE.'posts/1/retry', ['revision' => $p->revision])->assertConflict();
+        $this->postJson(self::BASE.'posts/'.$p->id.'/retry', ['revision' => $p->revision])->assertConflict();
     }
 
     public function test_reel_with_instagram_login_and_backoff(): void
@@ -287,9 +289,9 @@ class InstagramPublishingTest extends TestCase
     {
         $draft = $this->draft('story');
         Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'video', 'codec_name' => 'h264', 'width' => 720, 'height' => 1280, 'pix_fmt' => 'yuv420p', 'avg_frame_rate' => '30/1']], 'format' => ['duration' => '61']]))]);
-        $this->postJson(self::BASE.'posts/1/upload', ['revision' => 1, 'file' => UploadedFile::fake()->create('clip.mp4', 64, 'video/mp4')])->assertUnprocessable();
+        $this->postJson(self::BASE.'posts/'.$draft['id'].'/upload', ['revision' => 1, 'file' => UploadedFile::fake()->create('clip.mp4', 64, 'video/mp4')])->assertUnprocessable();
         config(['publishing.quota_mb' => 0]);
-        $this->postJson(self::BASE.'posts/1/upload', ['revision' => 1, 'file' => UploadedFile::fake()->image('photo.jpg', 720, 1280)])->assertUnprocessable();
+        $this->postJson(self::BASE.'posts/'.$draft['id'].'/upload', ['revision' => 1, 'file' => UploadedFile::fake()->image('photo.jpg', 720, 1280)])->assertUnprocessable();
         $this->assertSame([], Storage::disk('publishing')->files());
     }
 
@@ -310,7 +312,7 @@ class InstagramPublishingTest extends TestCase
         $date = now('Asia/Dubai')->addMinutes(2);
         $p = $this->action($p, 'schedule', ['scheduled_at' => $date->format('Y-m-d\TH:i')]);
         $p = $this->action($p, 'schedule', ['scheduled_at' => $date->addDay()->format('Y-m-d\TH:i')]);
-        $this->assertSame('scheduled', $this->step(1, 180)->status);
+        $this->assertSame('scheduled', $this->step(180)->status);
         $this->action($p, 'edit');
         $this->travel(2)->days();
         $this->assertSame('draft', $this->step()->status);
@@ -330,7 +332,7 @@ class InstagramPublishingTest extends TestCase
         $this->action($p->toArray(), 'retry');
         $this->transient = true;
         for ($i = 0; $i < 4; $i++) {
-            $p = $this->step(1, 121);
+            $p = $this->step(121);
         }
         $this->assertSame('failed', $p->status);
         $this->assertSame(0, $this->publishes);
@@ -348,7 +350,7 @@ class InstagramPublishingTest extends TestCase
     public function test_queued_edit_and_invalid_schedule(): void
     {
         $p = $this->upload($this->draft());
-        $this->postJson(self::BASE.'posts/1/schedule', ['revision' => $p['revision'], 'scheduled_at' => '2020-01-01T10:00'])->assertUnprocessable();
+        $this->postJson(self::BASE.'posts/'.$p['id'].'/schedule', ['revision' => $p['revision'], 'scheduled_at' => '2020-01-01T10:00'])->assertUnprocessable();
         $p = $this->action($p, 'publish');
         $this->action($p, 'edit');
         $this->assertSame('draft', $this->step()->status);
@@ -371,6 +373,6 @@ class InstagramPublishingTest extends TestCase
         app(Uploads::class)->cleanup();
         $this->assertCount(0, InstagramPublication::sole()->assets);
         $this->assertDatabaseHas('publication_assets', ['position' => 1, 'kind' => 'image']);
-        $this->getJson(self::BASE.'assets/1')->assertNotFound();
+        $this->getJson(self::BASE.'assets/'.$p['assets'][0]['id'])->assertNotFound();
     }
 }
