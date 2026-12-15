@@ -23,18 +23,24 @@ final class PublishingApi
         try {
             if ($fb) {
                 abort_unless($a->publishing_token, 422, 'Reconnect Facebook with instagram_content_publish access.');
+                $profile = $this->client->publishing($a, $id, ['fields' => 'id,username']);
+                abort_unless((string) ($profile['id'] ?? '') === $id && is_string($profile['username'] ?? null) && trim($profile['username']) !== '', 422, 'Verify the connected professional account.');
+                // Facebook's IG User fields do not establish Business eligibility for Stories.
+                $canPublishStories = false;
+            } else {
+                $profile = $this->client->publishing($a, 'me', ['fields' => 'user_id,account_type']);
+                $type = $profile['account_type'] ?? null;
+                abort_unless((string) ($profile['user_id'] ?? '') === $id && in_array($type, ['BUSINESS', 'MEDIA_CREATOR', 'CREATOR'], true), 422, 'Verify the connected professional account.');
+                $canPublishStories = $type === 'BUSINESS';
             }
+
             // The publishing-limit edge requires content publishing permission on both providers.
-            $field = $fb ? 'id' : 'user_id';
-            $profile = $this->client->publishing($a, $fb ? $id : 'me', ['fields' => $field.',account_type']);
-            $type = $profile['account_type'] ?? null;
-            abort_unless((string) ($profile[$field] ?? '') === $id && in_array($type, ['BUSINESS', 'MEDIA_CREATOR', 'CREATOR'], true), 422, 'Verify the connected professional account.');
             $quota = $this->client->publishing($a, $id.'/content_publishing_limit', ['fields' => 'config,quota_usage'])['data'][0] ?? [];
             $used = $quota['quota_usage'] ?? null;
             $total = $quota['config']['quota_total'] ?? null;
             abort_unless(is_int($used) && $used >= 0 && is_int($total) && $total > 0, 502, 'Unable to verify the publishing limit.');
             $types = ['post', 'reel', 'carousel'];
-            if ($type === 'BUSINESS') {
+            if ($canPublishStories) {
                 $types[] = 'story';
             }
 

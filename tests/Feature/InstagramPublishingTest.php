@@ -47,6 +47,12 @@ class InstagramPublishingTest extends TestCase
 
     private string $type = 'BUSINESS';
 
+    private string $facebookId = '123';
+
+    private ?int $quotaTotal = 7;
+
+    private bool $denyQuota = false;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -80,13 +86,28 @@ class InstagramPublishingTest extends TestCase
                 return Http::response(['id' => (string) (500 + ++$this->created)]);
             }
             if (str_ends_with($path, '/content_publishing_limit')) {
-                return Http::response(['data' => [['config' => ['quota_total' => 7], 'quota_usage' => $this->used]]]);
+                if ($this->denyQuota) {
+                    return Http::response(['error' => ['code' => 10]], 403);
+                }
+
+                return Http::response(['data' => [['config' => ['quota_total' => $this->quotaTotal], 'quota_usage' => $this->used]]]);
             }
             if ($request['fields'] === 'status_code') {
                 return Http::response(['status_code' => $this->status]);
             }
 
-            return Http::response(['id' => '123', 'user_id' => '123', 'account_type' => $this->type]);
+            if ($path === '/v24.0/123' && parse_url($request->url(), PHP_URL_HOST) === 'graph.facebook.com') {
+                return match ($request['fields']) {
+                    'id,username' => Http::response(['id' => $this->facebookId, 'username' => 'studio']),
+                    'id,account_type' => Http::response(['error' => ['code' => 100]], 400),
+                    default => throw new \RuntimeException('Unexpected Facebook fields.'),
+                };
+            }
+            if ($path === '/v24.0/me' && parse_url($request->url(), PHP_URL_HOST) === 'graph.instagram.com' && $request['fields'] === 'user_id,account_type') {
+                return Http::response(['user_id' => '123', 'account_type' => $this->type]);
+            }
+
+            throw new \RuntimeException('Unexpected publishing request.');
         });
     }
 
@@ -233,10 +254,68 @@ class InstagramPublishingTest extends TestCase
         $this->postJson(self::BASE.'posts/'.$p->id.'/retry', ['revision' => $p->revision])->assertConflict();
     }
 
-    public function test_reel_with_instagram_login_and_backoff(): void
+    private function useInstagramLogin(): void
     {
         $this->account->provider = 'instagram';
+        $this->account->publishing_token = null;
         $this->account->save();
+    }
+
+    public function test_facebook_capabilities_use_supported_fields_and_existing_user_token(): void
+    {
+        $this->actingAs($this->admin)->getJson(self::BASE.'capabilities')->assertOk()
+            ->assertJsonPath('data.types', ['post', 'reel', 'carousel'])
+            ->assertJsonPath('data.used', 0)->assertJsonPath('data.total', 7)
+            ->assertDontSee($this->account->publishing_token);
+        Http::assertSentCount(2);
+        foreach (['123' => 'id,username', '123/content_publishing_limit' => 'config,quota_usage'] as $path => $fields) {
+            Http::assertSent(fn ($r) => $r->method() === 'GET'
+                && strtok($r->url(), '?') === 'https://graph.facebook.com/v24.0/'.$path
+                && $r['fields'] === $fields
+                && $r->hasHeader('Authorization', 'Bearer '.$this->account->publishing_token));
+        }
+        $this->postJson(self::BASE.'posts', ['type' => 'story', 'identity' => 'facebook:123:0'])->assertUnprocessable();
+        $this->assertDatabaseCount('instagram_publications', 0);
+    }
+
+    public function test_queued_facebook_story_requires_verified_business_status(): void
+    {
+        $queued = $this->action($this->upload($this->draft('reel'), true), 'publish');
+        // Simulate a Story queued before the capability check changed.
+        InstagramPublication::whereKey($queued['id'])->update(['type' => 'story']);
+
+        $this->assertSame('failed', $this->step()->status);
+        $this->assertSame(0, $this->created);
+        $this->assertSame(0, $this->publishes);
+    }
+
+    public function test_facebook_rejects_mismatched_identity_before_quota(): void
+    {
+        $this->facebookId = '456';
+        $this->actingAs($this->admin)->getJson(self::BASE.'capabilities')->assertUnprocessable();
+        Http::assertSentCount(1);
+    }
+
+    public function test_facebook_requires_publishing_permission_and_valid_quota(): void
+    {
+        $this->denyQuota = true;
+        $this->actingAs($this->admin)->getJson(self::BASE.'capabilities')->assertUnprocessable();
+        $this->denyQuota = false;
+        $this->quotaTotal = null;
+        $this->getJson(self::BASE.'capabilities')->assertStatus(502);
+    }
+
+    public function test_facebook_reel_uses_publishing_credential(): void
+    {
+        $this->action($this->upload($this->draft('reel'), true), 'publish');
+        $this->step();
+        $this->assertSame('published', $this->step()->status);
+        Http::assertSent(fn ($r) => $r->url() === 'https://graph.facebook.com/v24.0/123/media' && $r->hasHeader('Authorization', 'Bearer '.$this->account->publishing_token) && $r['media_type'] === 'REELS');
+    }
+
+    public function test_reel_with_instagram_login_and_backoff(): void
+    {
+        $this->useInstagramLogin();
         $this->action($this->upload($this->draft('reel'), true), 'publish');
         $this->transient = true;
         $this->assertSame(1, $this->step()->failures);
@@ -259,8 +338,9 @@ class InstagramPublishingTest extends TestCase
 
     public function test_business_story_and_limits(): void
     {
+        $this->useInstagramLogin();
         $this->type = 'CREATOR';
-        $this->actingAs($this->admin)->postJson(self::BASE.'posts', ['type' => 'story', 'identity' => 'facebook:123:0'])->assertUnprocessable();
+        $this->actingAs($this->admin)->postJson(self::BASE.'posts', ['type' => 'story', 'identity' => 'instagram:123:0'])->assertUnprocessable();
         $this->type = 'BUSINESS';
         $this->action($this->upload($this->draft('story')), 'publish');
         $this->step();
@@ -277,16 +357,18 @@ class InstagramPublishingTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_video_story_and_facebook_publishing_credential(): void
+    public function test_video_story_with_instagram_login(): void
     {
+        $this->useInstagramLogin();
         $this->action($this->upload($this->draft('story'), true), 'publish');
         $this->step();
         $this->assertSame('published', $this->step()->status);
-        Http::assertSent(fn ($r) => $r->url() === 'https://graph.facebook.com/v24.0/123/media' && $r->hasHeader('Authorization', 'Bearer '.$this->account->publishing_token) && $r['media_type'] === 'STORIES' && isset($r['video_url']));
+        Http::assertSent(fn ($r) => $r->url() === 'https://graph.instagram.com/v24.0/123/media' && $r->hasHeader('Authorization', 'Bearer '.$this->account->access_token) && $r['media_type'] === 'STORIES' && isset($r['video_url']));
     }
 
     public function test_storage_quota_and_invalid_duration_leave_no_file(): void
     {
+        $this->useInstagramLogin();
         $draft = $this->draft('story');
         Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'video', 'codec_name' => 'h264', 'width' => 720, 'height' => 1280, 'pix_fmt' => 'yuv420p', 'avg_frame_rate' => '30/1']], 'format' => ['duration' => '61']]))]);
         $this->postJson(self::BASE.'posts/'.$draft['id'].'/upload', ['revision' => 1, 'file' => UploadedFile::fake()->create('clip.mp4', 64, 'video/mp4')])->assertUnprocessable();
