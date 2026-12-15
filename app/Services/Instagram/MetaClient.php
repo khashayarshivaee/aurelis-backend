@@ -12,10 +12,26 @@ class MetaClient
 {
     public function facebook(string $path, #[SensitiveParameter] string $token, array $query = []): array
     {
-        return $this->get('graph.facebook.com', $path, $token, $query);
+        return $this->request('graph.facebook.com', $path, $token, $query);
     }
 
-    private function get(string $host, string $path, #[SensitiveParameter] string $token, array $query): array
+    public function publishing(InstagramAccount $account, string $path, #[SensitiveParameter] array $params): array
+    {
+        $host = match ($account->provider) {
+            'facebook' => 'graph.facebook.com','instagram' => 'graph.instagram.com'
+        };
+        if (! preg_match('~^(?:me|[1-9][0-9]{0,31})(?:/(?:media|media_publish|content_publishing_limit))?$~D', $path)) {
+            throw new HttpException(422, 'Invalid publishing target.');
+        }
+
+        // The publishing endpoint references require the Facebook User credential.
+        $credential = $account->provider === 'facebook' ? $account->publishing_token : $account->access_token;
+        abort_unless($credential, 422, 'Reconnect with publishing access.');
+
+        return $this->request($host, $path, $credential, $params, str_ends_with($path, '/media') || str_ends_with($path, '/media_publish'));
+    }
+
+    private function request(string $host, string $path, #[SensitiveParameter] string $token, #[SensitiveParameter] array $query, bool $post = false): array
     {
         $version = config('services.instagram.version');
         if (! is_string($version) || ! preg_match('/^v[0-9]+\.[0-9]+$/D', $version)) {
@@ -23,10 +39,11 @@ class MetaClient
         }
 
         try {
-            $response = Http::acceptJson()->withToken($token)->withoutRedirecting()
+            $request = Http::acceptJson()->withToken($token)->withoutRedirecting()
                 ->connectTimeout(max(1, config('services.instagram.connect_timeout')))
-                ->timeout(str_ends_with($path, '/insights') ? min(30, max(1, config('services.instagram.timeout'))) : max(1, config('services.instagram.timeout')))
-                ->get("https://{$host}/{$version}/{$path}", $query);
+                ->timeout(str_ends_with($path, '/insights') ? min(30, max(1, config('services.instagram.timeout'))) : max(1, config('services.instagram.timeout')));
+            $url = "https://{$host}/{$version}/{$path}";
+            $response = $post ? $request->asForm()->post($url, $query) : $request->get($url, $query);
         } catch (Throwable) {
             // Do not propagate an HTTP exception with credentials or provider diagnostics.
             throw new HttpException(503, 'Instagram verification is temporarily unavailable.');
@@ -77,7 +94,7 @@ class MetaClient
         $query = ['fields' => $fields, 'limit' => 50];
         $seen = [];
         do {
-            $result = $this->get($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, $account->access_token, $query);
+            $result = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, $account->access_token, $query);
             if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
                 throw new HttpException(502, 'Invalid media response.');
             }
@@ -106,7 +123,7 @@ class MetaClient
             default => throw new HttpException(422, 'Invalid provider.'),
         };
         // Queries cover one bounded window. Meta's previous/next URLs often refer to adjacent windows.
-        $result = $this->get($host, $id.'/insights', $account->access_token, $query);
+        $result = $this->request($host, $id.'/insights', $account->access_token, $query);
         if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
             throw new HttpException(502, 'Invalid Insights response.');
         }
@@ -119,7 +136,7 @@ class MetaClient
         $fields = 'id,username,biography,profile_picture_url,followers_count,follows_count,media_count';
         $data = $facebook
             ? $this->facebook($userId, $token, ['fields' => $fields])
-            : $this->get('graph.instagram.com', 'me', $token, ['fields' => 'user_id,'.$fields]);
+            : $this->request('graph.instagram.com', 'me', $token, ['fields' => 'user_id,'.$fields]);
         $id = $data[$facebook ? 'id' : 'user_id'] ?? null;
         $username = $data['username'] ?? null;
         if ((! is_string($id) && ! is_int($id)) || ! preg_match('/^[1-9][0-9]{0,31}$/D', (string) $id) || (string) $id === $token || ! is_string($username) || ! preg_match('/^[A-Za-z0-9._]{1,30}$/D', $username) || str_contains($username, $token)) {

@@ -10,6 +10,7 @@ use App\Services\Instagram\FacebookLogin;
 use App\Services\Instagram\MetaClient;
 use App\Services\Instagram\VerificationFailed;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Throwable;
 
@@ -41,29 +42,36 @@ class InstagramAccountController extends Controller
         $provider = $request->validated('provider', 'instagram');
         try {
             $page = null;
+            $publishingToken = null;
             if ($provider === 'facebook') {
                 $page = $this->facebook->select($token, $request->validated('facebook_page_id'), $id);
+                $publishingToken = $page['publishing_granted'] ? $token : null;
                 $token = $page['access_token'];
             }
             $profile = $this->client->profile($id, $token, $provider === 'facebook');
-            $account = InstagramAccount::firstOrNew(['slot' => InstagramAccount::SLOT]);
-            $account->forceFill($profile);
-            if ($account->provider !== $provider || $account->instagram_user_id !== $id) {
-                $account->media_synced_at = null;
-                $account->analytics_synced_at = null;
-            }
-            $account->provider = $provider;
-            $account->facebook_page_id = $page['facebook_page_id'] ?? null;
-            $account->facebook_page_name = $page['facebook_page_name'] ?? null;
-            $account->instagram_user_id = $id;
-            $account->access_token = $token;
-            // Neither profile endpoint attests the lifetime of the stored credential.
-            $account->token_expires_at = null;
-            $account->last_synced_at = now();
-            $account->status = 'connected';
-            $account->saveOrFail();
 
-            return new InstagramAccountResource($account);
+            return DB::transaction(function () use ($id, $profile, $provider, $page, $token, $publishingToken): InstagramAccountResource {
+                $account = InstagramAccount::lockForUpdate()->firstOrNew(['slot' => InstagramAccount::SLOT]);
+                $account->forceFill($profile);
+                if ($account->provider !== $provider || $account->instagram_user_id !== $id || $account->facebook_page_id !== ($page['facebook_page_id'] ?? null)) {
+                    $account->publishing_epoch = ($account->publishing_epoch ?? 0) + 1;
+                    $account->media_synced_at = null;
+                    $account->analytics_synced_at = null;
+                }
+                $account->publishing_token = $publishingToken;
+                $account->provider = $provider;
+                $account->facebook_page_id = $page['facebook_page_id'] ?? null;
+                $account->facebook_page_name = $page['facebook_page_name'] ?? null;
+                $account->instagram_user_id = $id;
+                $account->access_token = $token;
+                // Neither profile endpoint attests the lifetime of the stored credential.
+                $account->token_expires_at = null;
+                $account->last_synced_at = now();
+                $account->status = 'connected';
+                $account->saveOrFail();
+
+                return new InstagramAccountResource($account);
+            });
         } catch (Throwable $exception) {
             return $this->failure($exception);
         }

@@ -92,9 +92,20 @@ class FacebookLoginTest extends TestCase
             ->assertJsonPath('data.token_expires_at', null)->assertDontSee($this->input['access_token'])->assertDontSee($this->page['access_token']);
     }
 
+    public function test_publishing_user_credential_requires_grant_and_is_encrypted(): void
+    {
+        $this->grants[] = ['permission' => 'instagram_content_publish', 'status' => 'granted'];
+        $this->connect();
+        $account = InstagramAccount::sole();
+        $this->assertSame($this->input['access_token'], $account->publishing_token);
+        $this->assertArrayNotHasKey('publishing_token', $account->toArray());
+        $this->assertStringNotContainsString($account->publishing_token, $account->getRawOriginal('publishing_token'));
+    }
+
     public function test_page_credential_is_encrypted_and_reused_for_sync(): void
     {
         $this->connect();
+        $this->assertNull(InstagramAccount::sole()->publishing_token);
         $this->assertSame($this->page['access_token'], InstagramAccount::sole()->access_token);
         $this->assertStringNotContainsString($this->page['access_token'], DB::table('instagram_accounts')->value('access_token'));
         $this->travel(2)->minutes();

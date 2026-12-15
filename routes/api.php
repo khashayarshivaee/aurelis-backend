@@ -6,6 +6,7 @@ use App\Http\Controllers\InstagramAccountController;
 use App\Http\Controllers\InstagramAnalyticsController;
 use App\Http\Controllers\InstagramMediaController;
 use App\Http\Controllers\InstagramMediaProxyController;
+use App\Http\Controllers\PublishingController;
 use App\Http\Middleware\RequireActiveUser;
 use Illuminate\Support\Facades\Route;
 
@@ -60,3 +61,17 @@ Route::prefix('v1/instagram/assets/{provider}/{account}')
         Route::get('{media}/{variant}/{version}', InstagramMediaProxyController::class);
         Route::get('{media}/children/{child}/{variant}/{version}', InstagramMediaProxyController::class);
     });
+
+Route::prefix('v1/instagram/publishing')->controller(PublishingController::class)
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store', 'throttle:150,1,studio'])
+    ->group(function (): void {
+        Route::get('posts', 'index');
+        Route::get('posts/{post}', 'show')->whereNumber('post');
+        Route::get('assets/{asset}', 'preview')->whereNumber('asset');
+        Route::middleware(['can:administrator', 'throttle:40,1,studio-write'])->group(function (): void {
+            Route::get('capabilities', 'capabilities')->middleware('throttle:6,1,studio-check');
+            Route::post('posts', 'create');
+            Route::post('posts/{post}/{action}', 'change')->whereNumber('post')->where('action', 'save|upload|order|remove|delete|schedule|publish|cancel|retry|edit');
+        });
+    });
+Route::get('v1/instagram/delivery/{asset}/{attempt}', [PublishingController::class, 'deliver'])->whereNumber(['asset', 'attempt'])->middleware(['signed', 'throttle:120,1,studio-media'])->name('publication.file');

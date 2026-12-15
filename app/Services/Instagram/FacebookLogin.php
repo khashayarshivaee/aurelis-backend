@@ -72,6 +72,7 @@ final class FacebookLogin
                     throw new VerificationFailed('permission_denied', 'Page access unavailable.');
                 }
                 $item['access_token'] = $credential;
+                $item['publishing_granted'] = in_array('instagram_content_publish', $grants, true);
             }
             yield $item;
         }

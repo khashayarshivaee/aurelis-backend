@@ -29,6 +29,7 @@ return [
     */
 
     'disks' => [
+        'publishing' => ['driver' => 'local', 'root' => storage_path('app/instagram-publishing'), 'visibility' => 'private', 'throw' => true],
 
         'local' => [
             'driver' => 'local',
