@@ -31,7 +31,7 @@ class MetaClient
         return $this->request($host, $path, $credential, $params, str_ends_with($path, '/media') || str_ends_with($path, '/media_publish'));
     }
 
-    private function request(string $host, string $path, #[SensitiveParameter] string $token, #[SensitiveParameter] array $query, bool $post = false): array
+    private function request(string $host, string $path, #[SensitiveParameter] string $token, #[SensitiveParameter] array $query, bool $post = false, bool $inventory = false): array
     {
         $version = config('services.instagram.version');
         if (! is_string($version) || ! preg_match('/^v[0-9]+\.[0-9]+$/D', $version)) {
@@ -72,7 +72,28 @@ class MetaClient
             throw new HttpException(502, 'Invalid Meta response.');
         }
 
+        if ($inventory) {
+            if ($response->status() !== 200 || array_key_exists('error', $data) || ! empty($data['errors'])
+                || ! empty($data['partial']) || ! empty($data['is_partial']) || ! empty($data['paging']['partial'])) {
+                throw new HttpException(502, 'Incomplete media response.');
+            }
+            // Associative JSON decoding alone cannot distinguish an empty object from a list.
+            if (array_key_exists('data', $data) && ! is_array($response->object()->data ?? null)) {
+                throw new HttpException(502, 'Invalid media list.');
+            }
+        }
+
         return $data;
+    }
+
+    public function confirmMediaCount(InstagramAccount $account, int $count): void
+    {
+        $facebook = $account->provider === 'facebook';
+        $field = $facebook ? 'id' : 'user_id';
+        $profile = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $facebook ? $account->instagram_user_id : 'me', $account->access_token, ['fields' => $field.',media_count'], inventory: true);
+        if ((string) ($profile[$field] ?? '') !== $account->instagram_user_id || ($profile['media_count'] ?? null) !== $count) {
+            throw new HttpException(502, 'Unable to confirm complete media inventory.');
+        }
     }
 
     /** @return \Generator<int, array> */
@@ -93,16 +114,38 @@ class MetaClient
         }
         $query = ['fields' => $fields, 'limit' => 50];
         $seen = [];
+        $expected = null;
+        $received = 0;
         do {
-            $result = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, $account->access_token, $query);
+            $result = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, $account->access_token, $query, inventory: true);
             if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
                 throw new HttpException(502, 'Invalid media response.');
             }
+            $paging = array_key_exists('paging', $result) ? $result['paging'] : [];
+            if (! is_array($paging) || ($paging && array_is_list($paging))
+                || (array_key_exists('cursors', $paging) && ! is_array($paging['cursors']))) {
+                throw new HttpException(502, 'Invalid media pagination.');
+            }
+            if (isset($result['summary']['total_count'])) {
+                $total = $result['summary']['total_count'];
+                if (! is_int($total) || $total < 0 || ($expected !== null && $expected !== $total)) {
+                    throw new HttpException(502, 'Invalid media total.');
+                }
+                $expected = $total;
+            }
+            $received += count($result['data']);
             yield $result['data'];
-            if (empty($result['paging']['next'])) {
+            if (! array_key_exists('next', $paging)) {
+                if (($expected !== null && $received !== $expected) || ! empty($paging['has_next_page']) || ! empty($paging['has_more']) || ! empty($result['has_more']) || ! empty($result['has_next_page'])) {
+                    throw new HttpException(502, 'Incomplete media inventory.');
+                }
+
                 return;
             }
-            $cursor = $result['paging']['cursors']['after'] ?? null;
+            if (! is_string($paging['next']) || trim($paging['next']) === '') {
+                throw new HttpException(502, 'Invalid media pagination.');
+            }
+            $cursor = $paging['cursors']['after'] ?? null;
             if (! is_string($cursor) || ! preg_match('/^[a-zA-Z0-9._~+\/=-]{1,2048}$/D', $cursor)
                 || str_contains($cursor, '..') || isset($seen[$cursor]) || str_contains($cursor, $account->access_token)) {
                 throw new HttpException(502, 'Invalid media cursor.');

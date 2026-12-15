@@ -31,6 +31,10 @@ final class AssetLinks
 
     public static function media(InstagramMedia $post, ?InstagramMediaChild $child = null): array
     {
+        if ($post->unavailable_at !== null) {
+            return ['media_url' => null, 'thumbnail_url' => null];
+        }
+
         $path = self::path($post).'/'.$post->media_id;
         if ($child) {
             $path .= '/children/'.$child->media_id;

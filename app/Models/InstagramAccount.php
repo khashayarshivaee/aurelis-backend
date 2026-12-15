@@ -30,6 +30,11 @@ class InstagramAccount extends Model
         return $this->hasMany(InstagramMedia::class)->where('instagram_user_id', $this->instagram_user_id)->where('provider', $this->provider);
     }
 
+    public function activeMedia(): HasMany
+    {
+        return $this->media()->whereNull('instagram_media.unavailable_at');
+    }
+
     public function connectionStatus(): string
     {
         return $this->token_expires_at?->isPast() ? 'expired' : $this->status;

@@ -21,7 +21,7 @@ class InstagramMediaController extends Controller
     {
         $account = $this->account();
         abort_unless($account, 409, 'Connect Instagram first.');
-        $query = $account->media();
+        $query = $account->activeMedia();
         if ($request->filled('search')) {
             $term = strtr($request->validated('search'), ['!' => '!!', '%' => '!%', '_' => '!_']);
             $query->whereRaw("caption LIKE ? ESCAPE '!'", ['%'.$term.'%']);
@@ -45,7 +45,7 @@ class InstagramMediaController extends Controller
         $account = $this->account();
         abort_unless($account, 404);
 
-        return new InstagramMediaResource($account->media()->with('children')->where('media_id', $media)->firstOrFail());
+        return new InstagramMediaResource($account->activeMedia()->with('children')->where('media_id', $media)->firstOrFail());
     }
 
     public function status(MediaSync $service): JsonResponse

@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class InstagramPublishingTest extends TestCase
@@ -40,6 +41,8 @@ class InstagramPublishingTest extends TestCase
     private string $status = 'FINISHED';
 
     private int $publishes = 0;
+
+    private bool $rejectMedia = false;
 
     private bool $ambiguous = false;
 
@@ -81,6 +84,9 @@ class InstagramPublishingTest extends TestCase
                 return Http::response(['id' => '999']);
             }
             if (str_ends_with($path, '/media')) {
+                if ($this->rejectMedia) {
+                    return Http::response(['error' => ['code' => 100, 'message' => 'private diagnostics '.$this->account->publishing_token]], 400);
+                }
                 $this->delivery = $request['image_url'] ?? $request['video_url'] ?? '';
 
                 return Http::response(['id' => (string) (500 + ++$this->created)]);
@@ -126,8 +132,8 @@ class InstagramPublishingTest extends TestCase
         $portrait = in_array($p['type'], ['story', 'reel']);
         $file = UploadedFile::fake()->image('photo.jpg', 720, $portrait ? 1280 : 720);
         if ($video) {
-            Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'video', 'codec_name' => 'h264', 'width' => 720, 'height' => $portrait ? 1280 : 720, 'pix_fmt' => 'yuv420p', 'avg_frame_rate' => '30/1']], 'format' => ['duration' => '12']]))]);
-            $file = UploadedFile::fake()->create('clip.mp4', 64, 'video/mp4');
+            Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'video']]]))]);
+            $file = UploadedFile::fake()->createWithContent('clip.mp4', file_get_contents(base_path('tests/Fixtures/sample.mp4')));
         }
 
         return $this->action($p, 'upload', ['file' => $file]);
@@ -161,7 +167,7 @@ class InstagramPublishingTest extends TestCase
     public function test_uploads_order_validation_and_deletion(): void
     {
         $p = $this->draft('carousel');
-        foreach ([UploadedFile::fake()->create('bad.php', 1, 'application/x-php'), UploadedFile::fake()->image('tiny.jpg', 8, 8), UploadedFile::fake()->image('wide.jpg', 900, 120)] as $file) {
+        foreach ([UploadedFile::fake()->create('bad.php', 1, 'application/x-php'), UploadedFile::fake()->createWithContent('forged.mp4', '<?php echo 1;'), UploadedFile::fake()->image('not-jpeg.png', 32, 32)] as $file) {
             $this->postJson(self::BASE.'posts/'.$p['id'].'/upload', ['revision' => 1, 'file' => $file])->assertUnprocessable();
         }
         $p = $this->upload($this->upload($p));
@@ -366,12 +372,13 @@ class InstagramPublishingTest extends TestCase
         Http::assertSent(fn ($r) => $r->url() === 'https://graph.instagram.com/v24.0/123/media' && $r->hasHeader('Authorization', 'Bearer '.$this->account->access_token) && $r['media_type'] === 'STORIES' && isset($r['video_url']));
     }
 
-    public function test_storage_quota_and_invalid_duration_leave_no_file(): void
+    public function test_storage_quota_and_missing_video_stream_leave_no_file(): void
     {
         $this->useInstagramLogin();
         $draft = $this->draft('story');
-        Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'video', 'codec_name' => 'h264', 'width' => 720, 'height' => 1280, 'pix_fmt' => 'yuv420p', 'avg_frame_rate' => '30/1']], 'format' => ['duration' => '61']]))]);
-        $this->postJson(self::BASE.'posts/'.$draft['id'].'/upload', ['revision' => 1, 'file' => UploadedFile::fake()->create('clip.mp4', 64, 'video/mp4')])->assertUnprocessable();
+        Process::fake(['*' => Process::result(output: json_encode(['streams' => [['codec_type' => 'audio']]]))]);
+        $file = UploadedFile::fake()->createWithContent('clip.mp4', file_get_contents(base_path('tests/Fixtures/sample.mp4')));
+        $this->postJson(self::BASE.'posts/'.$draft['id'].'/upload', ['revision' => 1, 'file' => $file])->assertUnprocessable();
         config(['publishing.quota_mb' => 0]);
         $this->postJson(self::BASE.'posts/'.$draft['id'].'/upload', ['revision' => 1, 'file' => UploadedFile::fake()->image('photo.jpg', 720, 1280)])->assertUnprocessable();
         $this->assertSame([], Storage::disk('publishing')->files());
@@ -456,5 +463,53 @@ class InstagramPublishingTest extends TestCase
         $this->assertCount(0, InstagramPublication::sole()->assets);
         $this->assertDatabaseHas('publication_assets', ['position' => 1, 'kind' => 'image']);
         $this->getJson(self::BASE.'assets/'.$p['assets'][0]['id'])->assertNotFound();
+    }
+
+    public function test_unusual_jpeg_is_stored_byte_for_byte_with_server_selected_extension(): void
+    {
+        $file = UploadedFile::fake()->image('panorama.jpg', 1800, 120);
+        $bytes = file_get_contents($file->getPathname());
+        $p = $this->action($this->draft(), 'upload', ['file' => UploadedFile::fake()->createWithContent('pretend.mov', $bytes)]);
+        $asset = InstagramPublication::sole()->assets()->sole();
+        $this->assertStringEndsWith('.jpg', $asset->path);
+        $this->assertSame($bytes, Storage::disk('publishing')->get($asset->path));
+        $this->get(self::BASE.'assets/'.$p['assets'][0]['id'])->assertOk()->assertHeader('Content-Type', 'image/jpeg');
+    }
+
+    #[TestWith(['mp4', 'video/mp4'])]
+    #[TestWith(['mov', 'video/quicktime'])]
+    public function test_original_video_with_44100_hz_aac_reaches_private_and_signed_delivery(string $ext, string $mime): void
+    {
+        $binary = config('publishing.ffprobe');
+        if (! Process::run([$binary, '-version'])->successful()) {
+            $this->markTestSkipped('FFprobe is required for the real media integration test.');
+        }
+        $path = base_path("tests/Fixtures/sample.$ext");
+        $probe = Process::run([$binary, '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name,sample_rate', '-of', 'json', $path]);
+        $audio = json_decode($probe->output(), true)['streams'][0];
+        $this->assertSame('aac', $audio['codec_name']);
+        $this->assertSame('44100', $audio['sample_rate']);
+        $bytes = file_get_contents($path);
+        $file = UploadedFile::fake()->createWithContent('client-name.jpg', $bytes);
+        $p = $this->action($this->draft('reel'), 'upload', ['file' => $file]);
+        $asset = InstagramPublication::findOrFail($p['id'])->assets()->sole();
+        $this->assertStringEndsWith('.'.$ext, $asset->path);
+        $this->assertSame($bytes, Storage::disk('publishing')->get($asset->path));
+        $this->get(self::BASE.'assets/'.$asset->id)->assertOk()->assertHeader('Content-Type', $mime);
+        $this->action($p, 'publish');
+        (new PublishInstagram($p['id']))->handle(app(Publisher::class));
+        Auth::forgetGuards();
+        $delivery = $this->get($this->delivery)->assertOk()->assertHeader('Content-Type', $mime);
+        $this->assertSame(hash('sha256', $bytes), hash_file('sha256', $delivery->baseResponse->getFile()->getPathname()));
+    }
+
+    public function test_meta_rejection_is_actionable_without_provider_diagnostics(): void
+    {
+        $this->action($this->upload($this->draft()), 'publish');
+        $this->rejectMedia = true;
+        $post = $this->step();
+        $this->assertSame('failed', $post->status);
+        $this->getJson(self::BASE.'posts/'.$post->id)->assertOk()->assertSee('original file')->assertDontSee('private diagnostics')->assertDontSee($this->account->publishing_token);
+        $this->assertSame(0, $this->publishes);
     }
 }

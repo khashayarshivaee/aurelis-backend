@@ -38,8 +38,8 @@ final class AnalyticsSync
         $job = new SyncInstagramAnalytics($a->id, $key, $lock->owner());
         try {
             $tasks = InsightRegistry::plan($from, $to);
-            $maxId = $a->media()->max('id') ?? 0;
-            $total = count($tasks) + $a->media()->where('id', '<=', $maxId)->count();
+            $maxId = $a->activeMedia()->max('id') ?? 0;
+            $total = count($tasks) + $a->activeMedia()->where('id', '<=', $maxId)->count();
             Cache::put($key, ['state' => 'queued', 'processed' => 0, 'total' => $total, 'unavailable' => [], 'from' => $from, 'to' => $to], self::LEASE);
             Cache::put($key.':work', compact('tasks', 'maxId') + ['cursor' => 0, 'step' => 0, 'unsupported' => []], self::LEASE);
             Bus::dispatch($job);
@@ -80,7 +80,7 @@ final class AnalyticsSync
         if ($work['tasks'] || $work['cursor'] >= $work['maxId']) {
             return;
         }
-        $media = $a->media()->whereBetween('id', [$work['cursor'] + 1, $work['maxId']])->orderBy('id')->limit(20)->get();
+        $media = $a->activeMedia()->whereBetween('id', [$work['cursor'] + 1, $work['maxId']])->orderBy('id')->limit(20)->get();
         foreach ($media as $post) {
             $work['cursor'] = $post->id;
             $work['tasks'][] = ['kind' => 'media', 'id' => $post->media_id, 'format' => $post->kind, 'metrics' => InsightRegistry::media($post->kind)];

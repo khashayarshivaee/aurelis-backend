@@ -65,7 +65,11 @@ final class Publisher
                 return;
             }
             if ($e instanceof VerificationFailed) {
-                $this->fail($p, 'Meta rejected the request. Check media and permissions.');
+                $this->fail($p, match ($e->reason) {
+                    'permission_denied' => 'Instagram denied publishing access. Check the publishing permissions.',
+                    'token_expired', 'token_rejected' => 'Instagram could not authorize this account. Reconnect before retrying.',
+                    default => 'Instagram rejected this request. Check the original file and caption against Instagram’s publishing requirements.',
+                });
 
                 return;
             }
@@ -118,7 +122,11 @@ final class Publisher
             return;
         }
         if ($status !== 'FINISHED') {
-            $this->fail($p, $status === 'EXPIRED' ? 'Container expired. Retry to recreate.' : 'Media was not ready. Check format and retry.');
+            $this->fail($p, match ($status) {
+                'EXPIRED' => 'Container expired. Retry to recreate.',
+                'ERROR' => 'Instagram could not process this media. Check the original file format and try another file.',
+                default => 'Instagram did not finish processing the media in time. Retry later.',
+            });
 
             return;
         }

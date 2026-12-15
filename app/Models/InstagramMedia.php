@@ -13,7 +13,7 @@ class InstagramMedia extends Model
 
     protected function casts(): array
     {
-        return ['published_at' => 'immutable_datetime', 'synced_at' => 'immutable_datetime'];
+        return ['unavailable_at' => 'immutable_datetime', 'published_at' => 'immutable_datetime', 'synced_at' => 'immutable_datetime'];
     }
 
     public function children(): HasMany

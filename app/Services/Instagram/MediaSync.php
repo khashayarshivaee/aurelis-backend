@@ -27,7 +27,7 @@ final class MediaSync
         $state = $account ? Cache::get($this->key($account), []) : [];
 
         return $state + ['state' => 'idle', 'processed' => 0, 'connection' => $account?->connectionStatus() ?? 'disconnected',
-            'total' => $account?->media()->count() ?? 0, 'last_synced_at' => $account?->media_synced_at?->toISOString()];
+            'total' => $account?->activeMedia()->count() ?? 0, 'last_synced_at' => $account?->media_synced_at?->toISOString()];
     }
 
     public function start(InstagramAccount $account, bool $incremental = false): void
@@ -39,7 +39,7 @@ final class MediaSync
         }
         try {
             Cache::put($key, ['state' => 'queued'], 1200);
-            Bus::dispatch(new SyncInstagramMedia($account->id, $key, $lock->owner(), $incremental && $account->media_synced_at !== null));
+            Bus::dispatch(new SyncInstagramMedia($account->id, $key, $lock->owner(), $incremental));
         } catch (Throwable) {
             Cache::put($key, ['state' => 'failed'], 3600);
             $lock->release();
@@ -69,14 +69,18 @@ final class MediaSync
             $this->checkConnection($account, $job);
             Cache::put($job->key, ['state' => 'running', 'processed' => 0], 1200);
             $posts = [];
+            $complete = true;
             $albums = [];
             $token = $account->access_token;
             // Do not hold database locks across network calls. Commit only after every page succeeds.
             foreach ($this->client->mediaPages($account) as $page) {
                 $normalized = array_map(fn ($row) => $this->normalizer->normalize($row, $token), $page);
-                $known = $job->incremental ? $account->media()->whereIn('media_id', array_column($normalized, 'media_id'))->pluck('media_id')->flip() : collect();
+                $known = $job->incremental ? $account->activeMedia()->whereIn('media_id', array_column($normalized, 'media_id'))->pluck('media_id')->flip() : collect();
                 foreach ($normalized as $post) {
                     $id = $post['media_id'];
+                    if (isset($posts[$id]) || $post['kind'] === null || $post['media_product_type'] === 'STORY') {
+                        $complete = false;
+                    }
                     if ($known->has($id) || isset($posts[$id]) || $post['media_product_type'] === 'STORY') {
                         continue;
                     }
@@ -84,8 +88,14 @@ final class MediaSync
                         foreach ($this->client->mediaPages($account, $id) as $children) {
                             foreach ($children as $child) {
                                 $asset = $this->normalizer->normalize($child, $token, true);
+                                if (! $asset['media_type'] || isset($albums[$id][$asset['media_id']])) {
+                                    $complete = false;
+                                }
                                 $albums[$id][$asset['media_id']] = $asset;
                             }
+                        }
+                        if (count($albums[$id] ?? []) < 2) {
+                            $complete = false;
                         }
                     }
                     $posts[$id] = $post;
@@ -93,7 +103,21 @@ final class MediaSync
                 }
                 Cache::put($job->key, ['state' => 'running', 'processed' => $processed], 1200);
             }
-            DB::transaction(function () use ($job, $posts, $albums, $lock) {
+            // Only a full traversal can produce absence evidence. Confirm it independently
+            // against the same live identity, even when the feed appears completely empty.
+            $missing = [];
+            if (! $job->incremental) {
+                $local = $account->activeMedia()->pluck('id', 'media_id')->all();
+                $missing = array_values(array_diff_key($local, $posts));
+                if ($missing) {
+                    if (! $complete) {
+                        throw new RuntimeException;
+                    }
+                    $this->client->confirmMediaCount($account, count($posts));
+                }
+            }
+
+            DB::transaction(function () use ($job, $posts, $albums, $missing, $lock) {
                 $account = InstagramAccount::lockForUpdate()->findOrFail($job->accountId);
                 $this->checkConnection($account, $job);
                 if (! $lock->isOwnedByCurrentProcess()) {
@@ -102,15 +126,21 @@ final class MediaSync
                 $now = now();
                 $scope = ['instagram_account_id' => $account->id, 'instagram_user_id' => $account->instagram_user_id, 'provider' => $account->provider];
                 foreach (array_chunk($posts, 50) as $chunk) {
-                    InstagramMedia::upsert(array_map(fn ($post) => $post + $scope + ['synced_at' => $now], $chunk), [...array_keys($scope), 'media_id']);
+                    InstagramMedia::upsert(array_map(fn ($post) => $post + $scope + ['synced_at' => $now, 'unavailable_at' => null], $chunk), [...array_keys($scope), 'media_id']);
                 }
-                $parents = $account->media()->whereIn('media_id', array_map('strval', array_keys($albums)))->pluck('id', 'media_id');
+                $parents = $account->activeMedia()->whereIn('media_id', array_map('strval', array_keys($albums)))->pluck('id', 'media_id');
                 foreach ($albums as $id => $children) {
                     $rows = [];
                     foreach (array_values($children) as $position => $child) {
                         $rows[] = $child + ['instagram_media_id' => $parents[$id], 'position' => $position, 'synced_at' => $now];
                     }
                     InstagramMediaChild::upsert($rows, ['instagram_media_id', 'media_id']);
+                }
+                foreach (array_chunk($missing, 500) as $ids) {
+                    $account->activeMedia()->whereKey($ids)->update(['unavailable_at' => $now]);
+                }
+                if (! $lock->isOwnedByCurrentProcess()) {
+                    throw new RuntimeException;
                 }
                 $account->media_synced_at = $now;
                 $account->saveOrFail();

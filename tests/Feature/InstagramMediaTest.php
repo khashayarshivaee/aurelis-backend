@@ -6,7 +6,9 @@ use App\Jobs\SyncInstagramMedia;
 use App\Models\InstagramAccount;
 use App\Models\InstagramMedia;
 use App\Models\InstagramMediaChild;
+use App\Models\InstagramMediaInsight;
 use App\Models\User;
+use App\Services\Instagram\AssetLinks;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -75,13 +77,14 @@ class InstagramMediaTest extends TestCase
         $a = ['id' => '12', 'media_type' => 'IMAGE'];
         $b = ['id' => '13', 'media_type' => 'VIDEO'];
         Http::fake(['https://graph.instagram.com/v24.0/me/media*' => Http::sequence()
-            ->push(['data' => [$a, $a]])->push(['data' => [$b, $a + ['caption' => 'ignored']]])->push(['data' => [$a + ['caption' => 'updated']]])]);
+            ->push(['data' => [$a, $a]])->push(['data' => [$b, $a + ['caption' => 'ignored']]])->push(['data' => [$a + ['caption' => 'updated']]]),
+            'https://graph.instagram.com/v24.0/me?*' => Http::response(['user_id' => '123', 'media_count' => 1])]);
         $this->sync();
         $this->sync('success', 'incremental');
         $this->getJson(self::API.'/12')->assertJsonPath('data.caption', null);
         $this->sync();
         $this->getJson(self::API.'/12')->assertJsonPath('data.caption', 'updated');
-        $this->getJson(self::API.'/13')->assertJsonPath('data.kind', 'video');
+        $this->getJson(self::API.'/13')->assertNotFound();
         $this->assertSame(2, InstagramMedia::count());
     }
 
@@ -183,5 +186,109 @@ class InstagramMediaTest extends TestCase
         $this->getJson(self::API.'/9007199254740993')->assertJsonCount(2, 'data.children')
             ->assertJsonPath('data.children.0.media_url', fn ($url) => str_contains($url, '/children/123/original/'))->assertDontSee('fbcdn.net');
         $this->assertDatabaseCount('instagram_media', 1);
+    }
+
+    public function test_full_inventory_hides_missing_posts_but_preserves_history_and_restores_reappearing_media(): void
+    {
+        $this->admin();
+        $reel = ['id' => '41', 'media_type' => 'VIDEO', 'media_product_type' => 'REELS', 'media_url' => 'https://scontent.fbcdn.net/movie.mp4'];
+        $image = ['id' => '42', 'media_type' => 'IMAGE'];
+        $album = ['id' => '43', 'media_type' => 'CAROUSEL_ALBUM'];
+        $kept = ['id' => '44', 'media_type' => 'IMAGE'];
+        $last = ['id' => '45', 'media_type' => 'IMAGE'];
+        $paging = ['next' => 'https://example.invalid/next', 'cursors' => ['after' => 'page2']];
+        Http::fakeSequence()
+            ->push(['data' => [$reel, $image, $album, $kept, $last]])
+            ->push(['data' => [['id' => '51', 'media_type' => 'IMAGE', 'media_url' => 'https://scontent.fbcdn.net/image.jpg'], ['id' => '52', 'media_type' => 'VIDEO']]])
+            ->push(['data' => [$kept], 'paging' => $paging])
+            ->push(['data' => [$last]])
+            ->push(['id' => '123', 'media_count' => 2])
+            ->push(['data' => [$reel, $kept, $last]]);
+        $this->sync();
+        $original = InstagramMedia::where('media_id', '41')->sole();
+        $parent = InstagramMedia::where('media_id', '43')->sole();
+        $childUrl = AssetLinks::media($parent, $parent->children()->first())['media_url'];
+        $url = AssetLinks::media($original)['media_url'];
+        (new InstagramMediaInsight)->forceFill(['instagram_media_id' => $original->id, 'observations' => [], 'views' => 87, 'synced_at' => now()])->save();
+        $this->postJson(self::API.'/sync')->assertAccepted()->assertJsonPath('data.state', 'success')->assertJsonPath('data.total', 2);
+        $this->getJson(self::API)->assertJsonCount(2, 'data')->assertJsonPath('meta.total', 2);
+        foreach (['41', '42', '43'] as $id) {
+            $this->getJson(self::API.'/'.$id)->assertNotFound();
+            $this->assertNotNull(InstagramMedia::where('media_id', $id)->sole()->unavailable_at);
+        }
+        $this->getJson($url)->assertNotFound();
+        $this->getJson($childUrl)->assertNotFound();
+        $this->assertDatabaseCount('instagram_media_children', 2);
+        $this->getJson(self::API.'/45')->assertOk();
+        $this->getJson('/api/v1/instagram/analytics/media/41')->assertOk()->assertJsonPath('data.metrics.views', 87)->assertJsonPath('data.media_url', null)->assertJsonPath('data.thumbnail_url', null);
+        $this->sync();
+        $this->getJson(self::API.'/41')->assertOk();
+        $this->assertNull($original->refresh()->unavailable_at);
+        $this->assertSame($original->id, InstagramMediaInsight::sole()->instagram_media_id);
+        Http::assertNotSent(fn ($request) => $request->method() !== 'GET');
+    }
+
+    public function test_incremental_never_removes_and_empty_full_sync_requires_matching_account_count(): void
+    {
+        $this->admin();
+        $item = ['id' => '80', 'media_type' => 'IMAGE'];
+        Http::fakeSequence()->push(['data' => [$item]])->push(['data' => []])
+            ->push(['data' => []])->push(['id' => '123', 'media_count' => 1])
+            ->push(['data' => []])->push(['id' => '123', 'media_count' => 0])
+            ->push(['data' => [$item]]);
+        $this->sync();
+        $this->sync('success', 'incremental');
+        $this->getJson(self::API.'/80')->assertOk();
+        $this->sync('failed');
+        $this->getJson(self::API.'/80')->assertOk();
+        $this->sync();
+        $this->getJson(self::API.'/80')->assertNotFound();
+        $this->sync('success', 'incremental');
+        $this->getJson(self::API.'/80')->assertOk();
+        $this->assertDatabaseCount('instagram_media', 1);
+    }
+
+    public function test_reconciliation_is_scoped_to_account_and_provider_and_ignores_url_expiry(): void
+    {
+        $this->admin();
+        $item = ['id' => '81', 'media_type' => 'IMAGE'];
+        Http::fakeSequence()->push(['data' => [$item + ['media_url' => 'https://a.fbcdn.net/example.jpg'], ['id' => '82', 'media_type' => 'VIDEO']]])
+            ->push(['data' => [$item]])->push(['id' => '123', 'media_count' => 1]);
+        $this->sync();
+        $other = InstagramMedia::where('media_id', '82')->sole();
+        $other->replicate()->forceFill(['provider' => 'instagram'])->save();
+        $other->replicate()->forceFill(['instagram_user_id' => '456'])->save();
+        $this->sync();
+        $this->getJson(self::API.'/81')->assertOk()->assertJsonPath('data.media_url', null);
+        $this->assertSame(2, InstagramMedia::where('media_id', '82')->whereNull('unavailable_at')->count());
+        $this->assertNotNull($other->refresh()->unavailable_at);
+    }
+
+    public function test_partial_pagination_and_provider_failures_never_hide_saved_content(): void
+    {
+        $this->admin();
+        $page = ['data' => [['id' => '91', 'media_type' => 'IMAGE']]];
+        $paging = ['next' => 'https://example.invalid/next', 'cursors' => ['after' => 'a']];
+        $more = $page + ['paging' => $paging];
+        Http::fakeSequence()->push(['data' => [['id' => '90', 'media_type' => 'VIDEO', 'media_product_type' => 'REELS']]])
+            ->push($more)->push([], 503)
+            ->push($more)->push([], 429)
+            ->push($more)->push($more)
+            ->push($page + ['paging' => ['next' => 'next']])
+            ->push($page, 206)
+            ->push($page + ['paging' => ['has_more' => true]])
+            ->push($page + ['partial' => true])
+            ->push($page + ['summary' => ['total_count' => 2]])
+            ->push($page)->push(['id' => '456', 'media_count' => 1])
+            ->push($more)->push(['error' => ['code' => 10]], 403);
+        $this->sync();
+        $before = $this->account->refresh()->media_synced_at;
+        $this->travel(2)->minutes();
+        foreach (['failed', 'rate_limited', 'failed', 'failed', 'failed', 'failed', 'failed', 'failed', 'failed', 'revoked'] as $state) {
+            $this->travel(2)->minutes();
+            $this->sync($state);
+            $this->assertNull(InstagramMedia::sole()->unavailable_at);
+            $this->assertTrue($before->equalTo($this->account->refresh()->media_synced_at));
+        }
     }
 }

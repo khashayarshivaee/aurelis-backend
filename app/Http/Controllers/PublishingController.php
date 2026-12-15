@@ -99,13 +99,13 @@ final class PublishingController extends Controller
 
     public function change(PublishingRequest $request, int $post, string $action): PublicationResource
     {
-        $kind = null;
+        $extension = null;
         if ($action === 'upload') {
             $original = InstagramPublication::connected($this->account())->findOrFail($post);
-            $kind = $this->uploads->inspect($request->file('file'), $original->type);
+            $extension = $this->uploads->inspect($request->file('file'), $original->type);
         }
 
-        return DB::transaction(function () use ($request, $post, $action, $kind): PublicationResource {
+        return DB::transaction(function () use ($request, $post, $action, $extension): PublicationResource {
             $a = $this->account(true);
             $p = InstagramPublication::connected($a)->with('assets')->lockForUpdate()->findOrFail($post);
             abort_unless($p->revision === (int) $request->validated('revision'), 409, 'This publication changed. Reload before editing.');
@@ -146,7 +146,7 @@ final class PublishingController extends Controller
                     break;
                 case 'upload':
                     abort_if($p->assets->count() >= ($p->type === 'carousel' ? 10 : 1), 422, 'Attachment limit reached.');
-                    $this->uploads->store($p, $request->file('file'), $kind);
+                    $this->uploads->store($p, $request->file('file'), $extension);
                     break;
                 case 'retry':
                 case 'publish':

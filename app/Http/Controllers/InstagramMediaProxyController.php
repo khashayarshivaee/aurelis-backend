@@ -20,7 +20,7 @@ class InstagramMediaProxyController extends Controller
         if ($request->route('media') === null) {
             $url = $account->profile_picture_url;
         } else {
-            $post = $account->media()->where('media_id', $request->route('media'))->firstOrFail();
+            $post = $account->activeMedia()->where('media_id', $request->route('media'))->firstOrFail();
             $asset = $request->route('child') === null ? $post : $post->children()->where('media_id', $request->route('child'))->firstOrFail();
             $original = $request->route('variant') === 'original';
             $url = $original ? $asset->media_url : $asset->thumbnail_url;
