@@ -84,7 +84,7 @@ final class MediaStream
         return $headers;
     }
 
-    public function respond(Request $request, #[SensitiveParameter] string $url, bool $video): Response
+    public function respond(Request $request, #[SensitiveParameter] string $url, bool $video, ?int $maxBytes = null): Response
     {
         $range = $request->header('Range');
         if ($range !== null && (! $this->validRange($range) || count($request->headers->all('range')) !== 1)) {
@@ -115,13 +115,20 @@ final class MediaStream
             if (! in_array($status, [200, 206], true) || ! ($headers = $this->headers($upstream, $video, $range))) {
                 return $this->error(502);
             }
+            $length = $headers['Content-Length'] ?? null;
+            if ($maxBytes !== null) {
+                $total = isset($headers['Content-Range']) ? explode('/', $headers['Content-Range'])[1] : $length;
+                if (! $length || (int) $total > $maxBytes) {
+                    return $this->error(413);
+                }
+            }
             if ($request->isMethod('HEAD')) {
                 return new Response('', $status, $headers);
             }
-            $response = new StreamedResponse(function () use ($body, $user, $global) {
+            $response = new StreamedResponse(function () use ($body, $user, $global, $maxBytes, $length) {
                 $previous = ignore_user_abort(true);
                 try {
-                    $this->copy($body);
+                    $this->copy($body, $maxBytes === null ? PHP_INT_MAX : (int) $length);
                 } catch (Throwable) {
                     // Once headers are committed, end a broken transfer without appending diagnostics.
                 } finally {
@@ -145,11 +152,12 @@ final class MediaStream
         }
     }
 
-    private function copy(StreamInterface $body): void
+    private function copy(StreamInterface $body, int $remaining): void
     {
         $deadline = hrtime(true) + 120_000_000_000;
-        while (! $body->eof() && ! connection_aborted() && hrtime(true) < $deadline) {
-            $chunk = $body->read(65536);
+        while ($remaining > 0 && ! $body->eof() && ! connection_aborted() && hrtime(true) < $deadline) {
+            $chunk = $body->read(min(65536, $remaining));
+            $remaining -= strlen($chunk);
             if ($chunk === '') {
                 break;
             }

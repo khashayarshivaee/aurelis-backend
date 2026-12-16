@@ -15,6 +15,8 @@ return [
     */
 
     'instagram' => [
+        'inbox_timeout' => (int) env('INSTAGRAM_INBOX_TIMEOUT', 60),
+        'inbox_ipv4' => (bool) env('INSTAGRAM_INBOX_IPV4', true),
         'proxy_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS', 24),
         'proxy_user_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS_PER_USER', 12),
         'version' => env('INSTAGRAM_API_VERSION', 'v24.0'),

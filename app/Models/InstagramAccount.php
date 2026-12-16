@@ -25,6 +25,21 @@ class InstagramAccount extends Model
         ];
     }
 
+    public function inboxScope(): string
+    {
+        return hash('sha256', implode(':', [$this->id, $this->provider, $this->instagram_user_id, $this->facebook_page_id]));
+    }
+
+    public function conversations(): HasMany
+    {
+        return $this->hasMany(InstagramConversation::class, 'scope', 'inbox_scope');
+    }
+
+    public function getInboxScopeAttribute(): string
+    {
+        return $this->inboxScope();
+    }
+
     public function media(): HasMany
     {
         return $this->hasMany(InstagramMedia::class)->where('instagram_user_id', $this->instagram_user_id)->where('provider', $this->provider);

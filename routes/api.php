@@ -4,6 +4,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Controllers\InstagramAccountController;
 use App\Http\Controllers\InstagramAnalyticsController;
+use App\Http\Controllers\InstagramInboxController;
 use App\Http\Controllers\InstagramMediaController;
 use App\Http\Controllers\InstagramMediaProxyController;
 use App\Http\Controllers\PublishingController;
@@ -75,3 +76,18 @@ Route::prefix('v1/instagram/publishing')->controller(PublishingController::class
         });
     });
 Route::get('v1/instagram/delivery/{asset}/{attempt}', [PublishingController::class, 'deliver'])->whereNumber(['asset', 'attempt'])->middleware(['signed', 'throttle:120,1,studio-media'])->name('publication.file');
+
+Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'can:administrator', 'cache.headers:no_store', 'throttle:120,1,inbox'])
+    ->where(['conversation' => '[1-9][0-9]{0,17}'])->group(function (): void {
+        Route::get('conversations', 'index');
+        Route::get('conversations/{conversation}', 'show');
+        Route::get('conversations/{conversation}/messages', 'messages');
+        Route::get('conversations/{conversation}/contact', 'contact');
+        Route::get('conversations/{conversation}/media', 'media');
+        Route::get('conversations/{conversation}/avatar', 'asset');
+        Route::get('conversations/{conversation}/attachments/{attachment}', 'asset')->where('attachment', '[1-9][0-9]{0,17}');
+        Route::post('conversations/{conversation}/read', 'read');
+        Route::get('sync-status', 'status');
+        Route::post('sync', 'sync')->middleware('throttle:5,1,inbox-sync');
+    });
