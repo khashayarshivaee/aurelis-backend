@@ -21,7 +21,7 @@ class InstagramInboxController extends Controller
     private function account(): InstagramAccount
     {
         $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->first();
-        abort_unless($a?->provider === 'facebook' && $a->connectionStatus() === 'connected' && $a->facebook_page_id && $a->getRawOriginal('access_token'), 409, 'Connect a Facebook Page first.');
+        abort_unless($a?->inboxReady(), 409, 'Connect a Facebook Page first.');
 
         return $a;
     }
@@ -58,7 +58,13 @@ class InstagramInboxController extends Controller
             'last_message' => $latest ? [
                 'id' => $latest->id,
                 'direction' => $latest->direction,
-                'preview' => Str::limit($latest->body ?? '', 120),
+                'preview' => Str::limit($latest->body ?? match ($latest->content_kind) {
+                    'unsupported' => 'Unsupported message',
+                    'unknown' => 'Message unavailable',
+                    'share' => 'Shared media',
+                    'story' => 'Story',
+                    default => '',
+                }, 120),
                 'sent_at' => $latest->sent_at,
             ] : null,
         ];
@@ -103,7 +109,7 @@ class InstagramInboxController extends Controller
     {
         $query = $this->account()->conversations()->findOrFail($conversation)->messages()->with(['attachments' => fn ($q) => $q->orderBy('id')])->orderByDesc('sent_at')->orderByDesc('id');
 
-        return $this->page($request, $query, fn (InstagramMessage $m) => $m->only('id', 'direction', 'body', 'sent_at') + ['attachments' => $m->attachments->map($this->metadata(...))]);
+        return $this->page($request, $query, fn (InstagramMessage $m) => $m->only('id', 'direction', 'body', 'sent_at', 'content_kind') + ['attachments' => $m->attachments->map($this->metadata(...))]);
     }
 
     public function asset(Request $request, MediaStream $stream, int $conversation, ?int $attachment = null): Response

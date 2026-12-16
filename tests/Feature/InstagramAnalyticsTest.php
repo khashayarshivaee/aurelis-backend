@@ -98,6 +98,8 @@ class InstagramAnalyticsTest extends TestCase
 
     public function test_totals_are_provider_values_with_separate_daily_series_and_snapshots(): void
     {
+        $this->a->setInboxCredential(Str::random(50));
+        $this->a->save();
         $this->admin();
         $this->sync();
         $this->getJson(self::API.'overview')->assertOk()->assertJsonPath('data.current.values.reach', 40)->assertJsonPath('data.prior.values.reach', 32)
@@ -112,6 +114,7 @@ class InstagramAnalyticsTest extends TestCase
         $this->sync();
         $this->assertSame(2, InstagramFollowerSnapshot::count());
         foreach (Http::recorded() as [$r]) {
+            $this->assertTrue($r->hasHeader('Authorization', 'Bearer '.$this->token));
             $this->assertStringStartsWith('https://graph.facebook.com/v24.0/123', $r->url());
             $this->assertStringNotContainsString($this->token, $r->url());
         }

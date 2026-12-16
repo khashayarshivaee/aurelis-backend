@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardOverviewController;
+use App\Http\Controllers\InboxConnectionController;
 use App\Http\Controllers\InstagramAccountController;
 use App\Http\Controllers\InstagramAnalyticsController;
 use App\Http\Controllers\InstagramInboxController;
@@ -80,6 +81,12 @@ Route::get('v1/instagram/delivery/{asset}/{attempt}', [PublishingController::cla
 Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
     ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'can:administrator', 'cache.headers:no_store', 'throttle:120,1,inbox'])
     ->where(['conversation' => '[1-9][0-9]{0,17}'])->group(function (): void {
+        Route::get('connection', [InboxConnectionController::class, 'show']);
+        Route::prefix('connection')->middleware('throttle:6,1,inbox-credentials')->group(function (): void {
+            Route::post('connect', [InboxConnectionController::class, 'connect']);
+            Route::post('verify', [InboxConnectionController::class, 'verify']);
+            Route::post('disconnect', [InboxConnectionController::class, 'disconnect']);
+        });
         Route::get('conversations', 'index');
         Route::get('conversations/{conversation}', 'show');
         Route::get('conversations/{conversation}/messages', 'messages');

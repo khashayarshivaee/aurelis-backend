@@ -142,7 +142,7 @@ class InstagramInboxTest extends TestCase
     private function runSync(array $input = [], string $state = 'success'): void
     {
         $job = $this->requestSync($input);
-        for ($i = 0; $i < 3; $i++) {
+        for ($i = 0; $i < 10; $i++) {
             $job->handle(app(InboxSync::class));
             $last = Queue::pushed(SyncInstagramInbox::class)->last();
             if ($last === $job) {
@@ -159,7 +159,7 @@ class InstagramInboxTest extends TestCase
         Queue::swap(Queue::getFacadeRoot()->queue);
         $this->actingAs($this->admin)->postJson(self::API.'sync')->assertAccepted();
         Http::assertNothingSent();
-        foreach (range(1, 2) as $page) {
+        foreach (range(1, 3) as $step) {
             $job = Queue::pop();
             $this->assertNotNull($job);
             $payload = $job->getRawBody();
@@ -339,6 +339,7 @@ class InstagramInboxTest extends TestCase
     {
         $this->failure = 'switch';
         $this->requestSync()->handle(app(InboxSync::class));
+        Queue::pushed(SyncInstagramInbox::class)->last()->handle(app(InboxSync::class));
         $this->assertDatabaseCount('instagram_messages', 0);
         $this->a->forceFill(['facebook_page_id' => '77'])->save();
         $this->failure = '';
@@ -361,15 +362,15 @@ class InstagramInboxTest extends TestCase
         $this->getJson(self::API.'conversations/1')->assertJsonPath('data.unread_count', 20)->assertJsonPath('data.last_message.preview', 'message 20');
     }
 
-    #[TestWith(['broken', 'failed', 4])]
-    #[TestWith(['foreign', 'failed', 5])]
+    #[TestWith(['broken', 'failed', 6])]
+    #[TestWith(['foreign', 'failed', 7])]
     #[TestWith(['expired', 'token_rejected', 1])]
     #[TestWith(['denied', 'permission_denied', 1])]
-    #[TestWith(['limited', 'rate_limited', 1])]
-    #[TestWith(['timeout', 'failed', 2])]
+    #[TestWith(['limited', 'rate_limited', 3])]
+    #[TestWith(['timeout', 'failed', 6])]
     #[TestWith(['identity', 'failed', 1])]
     #[TestWith(['host', 'failed', 2])]
-    #[TestWith(['partial', 'failed', 8])]
+    #[TestWith(['partial', 'failed', 14])]
     public function test_safe_failures(string $failure, string $status, int $calls): void
     {
         $this->failure = $failure;

@@ -8,11 +8,11 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class InstagramMessage extends Model
 {
-    protected $hidden = ['body'];
+    protected $hidden = ['body', 'context'];
 
     protected function casts(): array
     {
-        return ['body' => 'encrypted', 'sent_at' => 'immutable_datetime', 'synced_at' => 'immutable_datetime'];
+        return ['context' => 'encrypted:array', 'body' => 'encrypted', 'sent_at' => 'immutable_datetime', 'synced_at' => 'immutable_datetime'];
     }
 
     public function conversation(): BelongsTo

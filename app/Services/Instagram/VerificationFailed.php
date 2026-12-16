@@ -12,6 +12,7 @@ final class VerificationFailed extends RuntimeException
         string $message,
         public readonly ?int $providerCode = null,
         public readonly ?array $profile = null,
+        public readonly ?int $retryAfter = null,
     ) {
         parent::__construct($message);
     }

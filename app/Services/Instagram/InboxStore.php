@@ -39,7 +39,7 @@ final class InboxStore
     }
 
     // Caller holds the account row lock for this entire conversation snapshot.
-    public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages): void
+    public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages): int
     {
         $other = $this->participant($a, $row);
         $identity = ['instagram_account_id' => $a->id, 'instagram_user_id' => $a->instagram_user_id, 'facebook_page_id' => $a->facebook_page_id, 'participant_id' => $other['id']];
@@ -81,6 +81,7 @@ final class InboxStore
         $known = $thread->messages()->with('attachments')
             ->whereIn('external_hash', array_map(fn ($item) => hash('sha256', $item['id']), $messages))
             ->get()->keyBy('external_hash');
+        $inserted = 0;
         foreach ($messages as $item) {
             $from = $item['from']['id'] ?? null;
             $incoming = $from === $other['id'];
@@ -98,15 +99,45 @@ final class InboxStore
                 'sent_at' => $this->time($item['created_time']),
                 'synced_at' => now(),
             ]);
-            if (isset($item['message'])) {
+            if (is_string($item['message'] ?? null) && trim($item['message']) !== '') {
                 $message->body = $this->safeText($a, $item['message']);
             }
+            $context = $message->context ?? [];
+            foreach (['story', 'shares'] as $field) {
+                if (! empty($item[$field]) && is_array($item[$field]) && ($field !== 'shares' || ! empty($item[$field]['data']))) {
+                    $payload = json_encode($item[$field], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+                    if (strlen($payload) <= 65536 && ! $this->sensitive($a, $payload)) {
+                        $context[$field] = array_replace_recursive($context[$field] ?? [], array_filter($item[$field], fn ($value) => filled($value)));
+                    }
+                }
+            }
+            if (($item['is_unsupported'] ?? false) === true) {
+                $context['is_unsupported'] = true;
+            }
+            $message->context = $context ?: null;
+            $message->content_kind = match (true) {
+                ! empty($context['story']) => 'story',
+                ! empty($context['shares']['data']) => 'share',
+                ! empty($item['attachments']['data']) || $message->content_kind === 'attachment' => 'attachment',
+                filled($message->body) => 'text',
+                isset($context['is_unsupported']) => 'unsupported',
+                default => 'unknown',
+            };
             $message->saveOrFail();
+            $inserted += (int) $message->wasRecentlyCreated;
+            $seen = [];
             foreach ($item['attachments']['data'] ?? [] as $index => $file) {
                 $kind = isset($file['image_data']) ? 'image' : (isset($file['video_data']) ? 'video' : 'file');
                 $metadata = $file[$kind.'_data'] ?? [];
                 $key = hash('sha256', $file['id'] ?? "slot:$index");
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
                 $asset = $message->wasRecentlyCreated ? new InstagramMessageAttachment : ($message->attachments->firstWhere('external_hash', $key) ?? new InstagramMessageAttachment);
+                if ($asset->exists && $kind === 'file' && $asset->kind !== 'file') {
+                    continue;
+                }
                 $asset->forceFill(['instagram_message_id' => $message->id, 'external_hash' => $key, 'kind' => $kind, 'synced_at' => now()]);
                 foreach (['width', 'height'] as $field) {
                     if (is_int($metadata[$field] ?? null) && $metadata[$field] > 0 && $metadata[$field] <= 100000) {
@@ -118,10 +149,20 @@ final class InboxStore
                     'video' => $metadata['url'] ?? $file['file_url'] ?? null,
                     default => null,
                 };
-                $asset->private_source = $this->privateSource($a, $source);
+                $asset->private_source = $this->privateSource($a, $source) ?? $asset->private_source;
                 $asset->saveOrFail();
             }
         }
+
+        return $inserted;
+    }
+
+    private function sensitive(InstagramAccount $a, #[\SensitiveParameter] string $text): bool
+    {
+        $decoded = rawurldecode($text);
+
+        return str_contains(strtolower($decoded), 'access_token') || str_contains($decoded, $a->access_token)
+            || ($a->inbox_access_token && str_contains($decoded, $a->inbox_access_token));
     }
 
     private function privateSource(InstagramAccount $a, #[\SensitiveParameter] mixed $url): ?string
@@ -129,13 +170,12 @@ final class InboxStore
         if (! is_string($url) || strlen($url) > 16384 || ! preg_match('~\Ahttps://[a-z0-9.-]+\.(fbcdn\.net|cdninstagram\.com)/~i', $url)) {
             return null;
         }
-        $decoded = rawurldecode($url);
 
-        return str_contains($decoded, $a->access_token) || str_contains(strtolower($decoded), 'access_token') ? null : $url;
+        return $this->sensitive($a, $url) ? null : $url;
     }
 
     private function safeText(InstagramAccount $a, #[\SensitiveParameter] string $text): string
     {
-        return preg_replace('~https?://[^\s/]*(?:fbcdn\.net|cdninstagram\.com|graph\.facebook\.com)/\S+~iu', '[private media]', str_replace($a->access_token, '[redacted]', $text));
+        return preg_replace('~https?://[^\s/]*(?:fbcdn\.net|cdninstagram\.com|graph\.facebook\.com)/\S+~iu', '[private media]', str_replace(array_filter([$a->access_token, $a->inbox_access_token]), '[redacted]', $text));
     }
 }

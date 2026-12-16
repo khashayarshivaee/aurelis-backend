@@ -12,15 +12,25 @@ final class MessagingClient
 {
     public function verify(InstagramAccount $a): void
     {
+        if ($a->inbox_provider === 'unified') {
+            $profile = $this->get($a, self::identifier($a->instagram_user_id), ['fields' => 'id,username']);
+            if (($profile['id'] ?? null) !== $a->instagram_user_id) {
+                throw new VerificationFailed('account_mismatch', 'The Instagram account does not match.');
+            }
+
+            return;
+        }
         $page = $this->get($a, 'me', ['fields' => 'id,instagram_business_account']);
         if (($page['id'] ?? null) !== $a->facebook_page_id || ($page['instagram_business_account']['id'] ?? null) !== $a->instagram_user_id) {
             throw new RuntimeException('account_changed');
         }
     }
 
-    public function conversations(InstagramAccount $a, ?string $after): array
+    public function conversations(InstagramAccount $a, ?string $after, int $limit = 50): array
     {
-        return $this->page($a, $a->facebook_page_id.'/conversations', ['platform' => 'instagram', 'fields' => 'id,updated_time,participants', 'limit' => 5], $after);
+        $id = $a->inbox_provider === 'unified' ? $a->instagram_user_id : $a->facebook_page_id;
+
+        return $this->page($a, self::identifier($id).'/conversations', ['platform' => 'instagram', 'fields' => 'id,updated_time,participants', 'limit' => $limit], $after);
     }
 
     public function conversation(InstagramAccount $a, string $id): array
@@ -33,25 +43,30 @@ final class MessagingClient
         return $row;
     }
 
-    public function messages(InstagramAccount $a, string $id): array
+    public function messages(InstagramAccount $a, string $id, callable $currentAccount): array
     {
         // Instagram only supplies message details for the most recent 20 IDs.
+        $fields = 'id,created_time,from,to,message,attachments';
+        if ($a->inbox_provider === 'unified') {
+            $fields .= ',shares{name,link},story,is_unsupported';
+        }
         $rows = [];
         $seen = [];
         $after = null;
         do {
-            [$items,$after] = $this->page($a, self::identifier($id).'/messages', ['fields' => 'id,created_time,from,to,message,attachments', 'limit' => 20 - count($rows)], $after);
+            if ($after !== null) {
+                $a = $currentAccount();
+            }
+            $previousCount = count($rows);
+            [$items,$after] = $this->page($a, self::identifier($id).'/messages', ['fields' => $fields, 'limit' => 20 - count($rows)], $after);
             foreach ($items as $item) {
                 $key = self::identifier($item['id'] ?? null);
-                if (isset($rows[$key])) {
-                    throw new RuntimeException('invalid_page');
-                }
-                $rows[$key] = $item;
+                $rows[$key] ??= $item;
                 if (count($rows) === 20) {
                     break;
                 }
             }
-            if ($after !== null && (! $items || isset($seen[$after]))) {
+            if ($after !== null && (count($rows) === $previousCount || isset($seen[$after]))) {
                 throw new RuntimeException('invalid_page');
             }
             if ($after !== null) {
@@ -101,7 +116,7 @@ final class MessagingClient
         $result = $this->get($a, $path, $params);
         $data = $result['data'] ?? null;
         $paging = $result['paging'] ?? [];
-        if (! is_array($data) || ! array_is_list($data) || ! is_array($paging)) {
+        if (! is_array($data) || count($data) > $params['limit'] || ! array_is_list($data) || ! is_array($paging)) {
             throw new RuntimeException('invalid_page');
         }
         if (! array_key_exists('next', $paging)) {
@@ -115,16 +130,30 @@ final class MessagingClient
         $cursor = $paging['cursors']['after'] ?? null;
         // Ignore every provider URL parameter, including embedded credentials.
         if (! is_string($next) || ! str_starts_with($next, 'https://graph.facebook.com/') || ! is_string($cursor)
-            || ! preg_match('~\A[A-Za-z0-9_+./=-]{1,2048}\z~D', $cursor) || str_contains($cursor, $a->access_token) || $cursor === $after) {
+            || ! preg_match('~\A[A-Za-z0-9_+./=-]{1,2048}\z~D', $cursor) || str_contains($cursor, $this->token($a)) || $cursor === $after) {
             throw new RuntimeException('invalid_page');
         }
 
         return [$data, $cursor];
     }
 
+    private function token(InstagramAccount $a): string
+    {
+        $token = match ($a->inbox_provider) {
+            'unified' => $a->inbox_access_token,
+            'facebook_page' => $a->access_token,
+            default => null,
+        };
+        if (! $token || $a->inbox_token_expires_at?->isPast()) {
+            throw new VerificationFailed('token_rejected', 'Inbox credential unavailable.');
+        }
+
+        return $token;
+    }
+
     private function get(InstagramAccount $a, string $path, array $params): array
     {
-        $token = $a->access_token;
+        $token = $this->token($a);
         if (! $token || $a->provider !== 'facebook' || $a->connectionStatus() !== 'connected' || config('services.instagram.version') !== 'v24.0'
             || ! preg_match('/^[1-9]\d{0,31}$/D', $a->facebook_page_id ?? '')) {
             throw new RuntimeException('disconnected');
@@ -132,21 +161,30 @@ final class MessagingClient
         for ($attempt = 0; $attempt < 2; $attempt++) {
             if ($attempt) {
                 usleep(250000);
+                $fresh = $a->fresh();
+                if (! $fresh?->inboxReady() || (! $a->isDirty('inbox_access_token') && $fresh->inboxGeneration() !== $a->inboxGeneration())) {
+                    throw new RuntimeException('account_changed');
+                }
             }
             try {
                 $response = Http::acceptJson()->withToken($token)->withoutRedirecting()
                     ->withOptions(config('services.instagram.inbox_ipv4') ? ['force_ip_resolve' => 'v4'] : [])
                     ->connectTimeout(max(1, config('services.instagram.connect_timeout')))
                     ->timeout(max(1, config('services.instagram.inbox_timeout')))
-                    ->get('https://graph.facebook.com/v24.0/'.$path, $params);
+                    ->get('https://graph.facebook.com/'.config('services.instagram.version').'/'.$path, $params);
             } catch (ConnectionException) {
                 continue;
             } catch (Throwable) {
                 throw new RuntimeException('unavailable');
             }
             $code = $response->json('error.code');
+            $retry = $response->header('Retry-After');
+            $seconds = ctype_digit($retry) ? (int) $retry : ((strtotime($retry) ?: 0) - time());
             if ($response->status() === 429 || in_array($code, [4, 17, 32, 613, 80002], true)) {
-                throw new VerificationFailed('rate_limited', 'Messaging rate limit reached.');
+                throw new VerificationFailed('rate_limited', 'Messaging rate limit reached.', retryAfter: max(60, $seconds));
+            }
+            if ($response->serverError() && $retry) {
+                throw new VerificationFailed('unavailable', 'Messaging temporarily unavailable.', retryAfter: max(10, $seconds));
             }
             if ($response->serverError()) {
                 continue;

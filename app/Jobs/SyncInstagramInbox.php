@@ -12,16 +12,15 @@ class SyncInstagramInbox implements ShouldBeEncrypted, ShouldQueue
 {
     use Queueable;
 
-    public int $tries = 1;
+    public int $tries = 3;
+
+    public array $backoff = [15, 60];
 
     public int $timeout = 600;
 
     public bool $failOnTimeout = true;
 
-    public function __construct(public int $accountId, public string $key, public string $owner, public string $mode, public ?int $conversationId = null, public ?string $cursor = null, public int $page = 0, public ?string $runId = null)
-    {
-        $this->runId ??= hash('sha256', $owner);
-    }
+    public function __construct(public int $accountId, public string $key, public string $owner) {}
 
     public function handle(InboxSync $sync): void
     {

@@ -55,6 +55,11 @@ class InstagramAccountController extends Controller
                 $account->forceFill($profile);
                 if ($account->provider !== $provider || $account->instagram_user_id !== $id || $account->facebook_page_id !== ($page['facebook_page_id'] ?? null)) {
                     $account->publishing_epoch = ($account->publishing_epoch ?? 0) + 1;
+                    if ($account->exists) {
+                        $account->setInboxCredential(null);
+                        $account->inbox_synced_at = null;
+                        DB::table('instagram_inbox_runs')->where('instagram_account_id', $account->id)->delete();
+                    }
                     $account->media_synced_at = null;
                     $account->analytics_synced_at = null;
                 }
