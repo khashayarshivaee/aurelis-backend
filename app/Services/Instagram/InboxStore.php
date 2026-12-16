@@ -45,14 +45,21 @@ final class InboxStore
         $identity = ['instagram_account_id' => $a->id, 'instagram_user_id' => $a->instagram_user_id, 'facebook_page_id' => $a->facebook_page_id, 'participant_id' => $other['id']];
         $contact = InstagramContact::where($identity)->first() ?? new InstagramContact;
         $contact->forceFill($identity + ['synced_at' => now()]);
-        foreach (['name' => $profile['name'] ?? null, 'username' => $profile['username'] ?? $other['username'] ?? null] as $key => $value) {
-            if (is_string($value) && $value !== '') {
-                $contact->$key = mb_substr($this->safeText($a, $value), 0, 255);
+        foreach (['name', 'username'] as $key) {
+            $value = $profile[$key] ?? null;
+            if (! is_string($value) || trim($value) === '') {
+                if (filled($contact->$key)) {
+                    continue;
+                }
+                $value = $other[$key] ?? null;
+            }
+            if (is_string($value) && trim($value) !== '') {
+                $contact->$key = mb_substr($this->safeText($a, trim($value)), 0, 255);
             }
         }
-        if (array_key_exists('profile_pic', $profile)) {
-            $avatar = $profile['profile_pic'];
-            $contact->avatar = $this->privateSource($a, $avatar);
+        $avatar = $this->privateSource($a, $profile['profile_pic'] ?? null);
+        if ($avatar !== null) {
+            $contact->avatar = $avatar;
         }
         $contact->saveOrFail();
         $id = MessagingClient::identifier($row['id']);

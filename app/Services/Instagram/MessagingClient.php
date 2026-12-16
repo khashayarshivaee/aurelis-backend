@@ -67,7 +67,9 @@ final class MessagingClient
         try {
             $profile = $this->get($a, self::identifier($participant), ['fields' => 'username,name,profile_pic']);
         } catch (VerificationFailed $e) {
-            if ($e->reason === 'provider_rejected' && $e->providerCode === 100) {
+            // Participant consent applies only to optional profile enrichment.
+            if (($e->reason === 'permission_denied' && $e->providerCode === 230)
+                || ($e->reason === 'provider_rejected' && $e->providerCode === 100)) {
                 return [];
             }
             throw $e;

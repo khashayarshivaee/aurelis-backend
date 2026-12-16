@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Jobs\SyncInstagramInbox;
 use App\Models\InstagramAccount;
+use App\Models\InstagramContact;
 use App\Models\User;
 use App\Services\Instagram\InboxSync;
 use App\Services\Instagram\MetaCdn;
@@ -30,6 +31,12 @@ class InstagramInboxTest extends TestCase
 
     private int $calls = 0;
 
+    private array $participant = ['id' => '22', 'username' => 'fiction'];
+
+    private array $overrides = [];
+
+    private bool $fiveMessages = false;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -43,6 +50,11 @@ class InstagramInboxTest extends TestCase
             $this->calls++;
             $path = parse_url($r->url(), PHP_URL_PATH);
             $after = $r['after'] ?? null;
+            if (isset($this->overrides[$path])) {
+                [$body, $status] = $this->overrides[$path];
+
+                return Http::response($body, $status);
+            }
             if ($this->failure === 'timeout') {
                 throw new ConnectionException('private');
             }
@@ -58,7 +70,7 @@ class InstagramInboxTest extends TestCase
             if ($path === '/v24.0/me') {
                 return Http::response(['id' => '77', 'instagram_business_account' => ['id' => $this->failure === 'identity' ? '99' : '11']]);
             }
-            $row = ['id' => 't_123', 'updated_time' => '2026-01-03T11:00:00+0400', 'participants' => ['data' => [['id' => '11'], ['id' => '22', 'username' => 'fiction']]]];
+            $row = ['id' => 't_123', 'updated_time' => '2026-01-03T11:00:00+0400', 'participants' => ['data' => [['id' => '11'], $this->participant]]];
             $paging = ['next' => 'https://graph.facebook.com/ignore?access_token=secret', 'cursors' => ['after' => 'next_1']];
             if ($path === '/v24.0/77/conversations') {
                 if ($this->failure === 'host') {
@@ -96,7 +108,15 @@ class InstagramInboxTest extends TestCase
                     return Http::response(['data' => [['id' => 'm_old', 'from' => ['id' => '22'], 'to' => ['data' => [['id' => '11']]], 'created_time' => '2026-01-02T12:00:00+0400', 'message' => 'Hello مرحبا سلام 💎', 'attachments' => ['data' => [['id' => 'a1', 'image_data' => ['width' => 320, 'url' => 'https://a.fbcdn.net/private']], ['id' => 'a2', 'video_data' => ['url' => 'signed-private']]]]]]]);
                 }
 
-                return Http::response(['data' => [['id' => 'm_new', 'from' => ['id' => '11'], 'to' => ['data' => [['id' => '22']]], 'created_time' => $row['updated_time'], 'message' => 'Thanks 💍']], 'paging' => $paging]);
+                $latest = ['id' => 'm_new', 'from' => ['id' => '11'], 'to' => ['data' => [['id' => '22']]], 'created_time' => $row['updated_time'], 'message' => 'Thanks 💍'];
+                $items = [$latest];
+                if ($this->fiveMessages) {
+                    foreach ([3, 2, 1] as $n) {
+                        $items[] = ['id' => 'm_'.$n, 'created_time' => "2026-01-03T10:0{$n}:00+0400"] + $latest;
+                    }
+                }
+
+                return Http::response(['data' => $items, 'paging' => $paging]);
             }
             if ($path === '/v24.0/22') {
                 if ($this->failure === 'switch') {
@@ -239,6 +259,65 @@ class InstagramInboxTest extends TestCase
         $this->assertDatabaseCount('instagram_conversations', 1);
         $this->assertDatabaseCount('instagram_messages', 2);
         $this->assertDatabaseCount('instagram_message_attachments', 2);
+    }
+
+    public function test_profile_consent_denial_preserves_five_messages_and_allows_later_enrichment(): void
+    {
+        $this->fiveMessages = true;
+        $this->participant['name'] = 'Participant Name';
+        $denied = [['error' => ['code' => 230, 'message' => 'User consent is required to access user profile']], 403];
+        $this->overrides['/v24.0/22'] = $denied;
+        $this->runSync();
+        $contact = InstagramContact::sole();
+        $this->assertSame('22', $contact->participant_id);
+        $this->assertSame('Participant Name', $contact->name);
+        $this->assertSame('fiction', $contact->username);
+        $this->assertNull($contact->avatar);
+        $this->assertDatabaseHas('instagram_conversations', ['instagram_contact_id' => $contact->id, 'external_id' => 't_123']);
+        $this->assertDatabaseCount('instagram_messages', 5);
+        $this->assertDatabaseCount('instagram_message_attachments', 2);
+
+        $this->overrides['/v24.0/22'] = [[
+            'id' => '22', 'name' => 'Enriched Name', 'username' => 'enriched',
+            'profile_pic' => 'https://a.fbcdn.net/example.jpg',
+        ], 200];
+        $this->runSync(['mode' => 'full']);
+        foreach ([$denied, [['id' => '22', 'name' => '  ', 'username' => '', 'profile_pic' => null], 200]] as $response) {
+            $this->overrides['/v24.0/22'] = $response;
+            $this->runSync(['conversation_id' => 1]);
+            $contact->refresh();
+            $this->assertSame('22', $contact->participant_id);
+            $this->assertSame('Enriched Name', $contact->name);
+            $this->assertSame('enriched', $contact->username);
+            $this->assertSame('https://a.fbcdn.net/example.jpg', $contact->avatar);
+        }
+        $this->assertDatabaseCount('instagram_contacts', 1);
+        $this->assertDatabaseCount('instagram_conversations', 1);
+        $this->assertDatabaseCount('instagram_messages', 5);
+        $this->assertDatabaseCount('instagram_message_attachments', 2);
+    }
+
+    public function test_consent_denial_without_participant_names_stores_no_placeholder(): void
+    {
+        $this->participant = ['id' => '22'];
+        $this->overrides['/v24.0/22'] = [['error' => ['code' => 230]], 403];
+        $this->runSync();
+        $this->assertDatabaseHas('instagram_contacts', ['participant_id' => '22', 'username' => null, 'name' => null, 'avatar' => null]);
+    }
+
+    #[TestWith(['/v24.0/me', 230, 403, 'permission_denied'])]
+    #[TestWith(['/v24.0/77/conversations', 230, 403, 'permission_denied'])]
+    #[TestWith(['/v24.0/t_123/messages', 230, 403, 'permission_denied'])]
+    #[TestWith(['/v24.0/22', 10, 403, 'permission_denied'])]
+    #[TestWith(['/v24.0/22', 190, 400, 'token_rejected'])]
+    #[TestWith(['/v24.0/22', 4, 429, 'rate_limited'])]
+    #[TestWith(['/v24.0/22', 999, 400, 'provider_rejected'])]
+    public function test_only_profile_consent_is_optional(string $path, int $code, int $status, string $state): void
+    {
+        $this->overrides[$path] = [['error' => ['code' => $code]], $status];
+        $this->runSync([], $state);
+        $this->assertDatabaseCount('instagram_contacts', 0);
+        $this->assertDatabaseCount('instagram_messages', 0);
     }
 
     public function test_concurrency_and_stale_jobs(): void
