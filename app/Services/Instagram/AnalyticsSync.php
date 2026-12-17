@@ -19,17 +19,18 @@ final class AnalyticsSync
 
     private function key(InstagramAccount $a): string
     {
-        return 'ig-analytics:'.hash('sha256', implode(':', InsightStore::scope($a)).':'.$a->getRawOriginal('access_token'));
+        return 'ig-analytics:'.hash('sha256', implode(':', InsightStore::scope($a)).':'.InstagramCredentials::generation($a));
     }
 
     public function status(InstagramAccount $a): array
     {
         return Cache::get($this->key($a), []) + ['state' => 'idle', 'processed' => 0, 'total' => 0, 'unavailable' => [], 'connection' => $a->connectionStatus(),
-            'permission' => InsightRegistry::PERMISSIONS[$a->provider], 'last_synced_at' => $a->analytics_synced_at?->toISOString()];
+            'refresh_allowed' => InstagramCapabilities::allows($a, 'analytics'), 'access' => InstagramCapabilities::states($a)['analytics'], 'permission' => InsightRegistry::PERMISSIONS[InstagramCredentials::facebookGraph($a) ? 'facebook' : 'instagram'], 'last_synced_at' => $a->analytics_synced_at?->toISOString()];
     }
 
     public function start(InstagramAccount $a, string $from, string $to): void
     {
+        abort_unless(InstagramCapabilities::allows($a, 'analytics'), 409, 'Verify Instagram Insights access.');
         $key = $this->key($a);
         $lock = Cache::lock($key.':lock', self::LEASE);
         if (! $lock->get()) {
@@ -101,8 +102,9 @@ final class AnalyticsSync
             }
         }
         try {
+            InstagramCredentials::ensureCurrent($a);
             $data = $kind === 'profile'
-                ? $this->client->profile($a->instagram_user_id, $a->access_token, $a->provider === 'facebook')
+                ? $this->client->profile($a->instagram_user_id, InstagramCredentials::token($a, 'analytics'), InstagramCredentials::facebookGraph($a), $a->unified_login ?? false)
                 : $this->client->insights($a, $task['id'] ?? $a->instagram_user_id, InsightRegistry::query($task));
         } catch (VerificationFailed $e) {
             if ($kind === 'profile' || $e->reason !== 'provider_rejected' || $e->providerCode !== 100) {
@@ -176,14 +178,15 @@ final class AnalyticsSync
             } while (config('queue.default') === 'sync');
             Bus::dispatch($job);
         } catch (VerificationFailed $e) {
+            InstagramCapabilities::failure($a, 'analytics', $e->reason);
             $state = match ($e->reason) {
                 'token_expired' => 'expired',
                 'token_rejected' => 'revoked',
                 'permission_denied' => 'permission_denied',
                 default => 'failed',
             };
-            if (in_array($state, ['expired', 'revoked'], true)) {
-                InstagramAccount::whereKey($a->id)->where('access_token', $a->getRawOriginal('access_token'))->update(['status' => $state]);
+            if (! $a->unified_login && in_array($state, ['expired', 'revoked'], true)) {
+                InstagramAccount::whereKey($a->id)->where('unified_login', false)->where('access_token', $a->getRawOriginal('access_token'))->update(['status' => $state]);
             }
             $this->finish($job, $state);
         } catch (HttpException $e) {

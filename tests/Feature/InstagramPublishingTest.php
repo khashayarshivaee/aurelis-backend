@@ -571,4 +571,20 @@ class InstagramPublishingTest extends TestCase
         $this->getJson(self::BASE.'posts/'.$post->id)->assertOk()->assertSee('original file')->assertDontSee('private diagnostics')->assertDontSee($this->account->publishing_token);
         $this->assertSame(0, $this->publishes);
     }
+
+    public function test_same_account_schedule_survives_promotion_and_uses_only_unified_credential(): void
+    {
+        $this->action($this->upload($this->draft()), 'schedule', ['scheduled_at' => now('Asia/Dubai')->addMinute()->format('Y-m-d\TH:i')]);
+        $token = Str::random(50);
+        $this->account->forceFill(['unified_login' => true, 'connection_epoch' => 1, 'inbox_access_token' => $token, 'connection_snapshot' => ['features' => ['publishing' => 'granted', 'media' => 'available']]])->save();
+        $before = count(Http::recorded());
+        $this->assertSame('501', $this->step(121)->container_id);
+        $this->assertSame('published', $this->step()->status);
+        $this->step();
+        $this->assertSame(1, $this->publishes);
+        foreach (Http::recorded()->slice($before) as [$request]) {
+            $this->assertTrue($request->hasHeader('Authorization', 'Bearer '.$token));
+            $this->assertStringStartsWith('https://graph.facebook.com/v24.0/', $request->url());
+        }
+    }
 }

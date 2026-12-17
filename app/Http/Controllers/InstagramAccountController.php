@@ -7,6 +7,7 @@ use App\Http\Requests\DiscoverInstagramRequest;
 use App\Http\Resources\InstagramAccountResource;
 use App\Models\InstagramAccount;
 use App\Services\Instagram\FacebookLogin;
+use App\Services\Instagram\InstagramCredentials;
 use App\Services\Instagram\MetaClient;
 use App\Services\Instagram\VerificationFailed;
 use Illuminate\Http\JsonResponse;
@@ -41,6 +42,8 @@ class InstagramAccountController extends Controller
         $request->json()->remove('access_token');
         $provider = $request->validated('provider', 'instagram');
         try {
+            $before = InstagramAccount::firstOrNew(['slot' => InstagramAccount::SLOT]);
+            abort_if($before->unified_login, 409, 'Manage your Unified Login connection.');
             $page = null;
             $publishingToken = null;
             if ($provider === 'facebook') {
@@ -50,8 +53,11 @@ class InstagramAccountController extends Controller
             }
             $profile = $this->client->profile($id, $token, $provider === 'facebook');
 
-            return DB::transaction(function () use ($id, $profile, $provider, $page, $token, $publishingToken): InstagramAccountResource {
+            return DB::transaction(function () use ($id, $profile, $provider, $page, $token, $publishingToken, $before): InstagramAccountResource {
                 $account = InstagramAccount::lockForUpdate()->firstOrNew(['slot' => InstagramAccount::SLOT]);
+                abort_if($account->unified_login || $before->inboxGeneration() !== $account->inboxGeneration(), 409, 'Connection changed.');
+                $account->connection_epoch = ($account->connection_epoch ?? 0) + 1;
+                $account->connection_verified_at = now();
                 $account->forceFill($profile);
                 if ($account->provider !== $provider || $account->instagram_user_id !== $id || $account->facebook_page_id !== ($page['facebook_page_id'] ?? null)) {
                     $account->publishing_epoch = ($account->publishing_epoch ?? 0) + 1;
@@ -85,17 +91,20 @@ class InstagramAccountController extends Controller
     public function refresh(): InstagramAccountResource|JsonResponse
     {
         $account = InstagramAccount::query()->where('slot', InstagramAccount::SLOT)->first();
+        if ($account?->unified_login) {
+            return app(UnifiedInstagramController::class)->refresh($account);
+        }
         if ($account?->connectionStatus() !== 'connected') {
             return response()->json(['message' => 'Reconnect the account first.', 'reason' => 'reconnect'], 409);
         }
         // A concurrent reconnection must supersede this request, including any token failure.
-        $current = InstagramAccount::query()->whereKey($account->id)->where('access_token', $account->getRawOriginal('access_token'));
+        $current = InstagramAccount::query()->whereKey($account->id)->where('unified_login', false)->where('connection_epoch', $account->connection_epoch)->where('access_token', $account->getRawOriginal('access_token'));
         try {
-            $token = $account->access_token;
+            $token = InstagramCredentials::token($account, 'profile');
             $facebook = $account->provider === 'facebook';
             $name = $facebook ? $this->facebook->verifyPage($token, $account->facebook_page_id, $account->instagram_user_id) : null;
             $profile = $this->client->profile($account->instagram_user_id, $token, $facebook);
-            $current->update($profile + ['facebook_page_name' => $name, 'last_synced_at' => now()]);
+            $current->update($profile + ['facebook_page_name' => $name, 'last_synced_at' => now(), 'connection_verified_at' => now()]);
 
             return $this->status();
         } catch (Throwable $exception) {

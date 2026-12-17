@@ -12,7 +12,7 @@ final class MessagingClient
 {
     public function verify(InstagramAccount $a): void
     {
-        if ($a->inbox_provider === 'unified') {
+        if (InstagramCredentials::dedicated($a)) {
             $profile = $this->get($a, self::identifier($a->instagram_user_id), ['fields' => 'id,username']);
             if (($profile['id'] ?? null) !== $a->instagram_user_id) {
                 throw new VerificationFailed('account_mismatch', 'The Instagram account does not match.');
@@ -28,7 +28,7 @@ final class MessagingClient
 
     public function conversations(InstagramAccount $a, ?string $after, int $limit = 50): array
     {
-        $id = $a->inbox_provider === 'unified' ? $a->instagram_user_id : $a->facebook_page_id;
+        $id = InstagramCredentials::dedicated($a) ? $a->instagram_user_id : $a->facebook_page_id;
 
         return $this->page($a, self::identifier($id).'/conversations', ['platform' => 'instagram', 'fields' => 'id,updated_time,participants', 'limit' => $limit], $after);
     }
@@ -47,7 +47,7 @@ final class MessagingClient
     {
         // Instagram only supplies message details for the most recent 20 IDs.
         $fields = 'id,created_time,from,to,message,attachments';
-        if ($a->inbox_provider === 'unified') {
+        if (InstagramCredentials::dedicated($a)) {
             $fields .= ',shares{name,link},story,is_unsupported';
         }
         $rows = [];
@@ -139,23 +139,14 @@ final class MessagingClient
 
     private function token(InstagramAccount $a): string
     {
-        $token = match ($a->inbox_provider) {
-            'unified' => $a->inbox_access_token,
-            'facebook_page' => $a->access_token,
-            default => null,
-        };
-        if (! $token || $a->inbox_token_expires_at?->isPast()) {
-            throw new VerificationFailed('token_rejected', 'Inbox credential unavailable.');
-        }
-
-        return $token;
+        return InstagramCredentials::token($a, 'inbox');
     }
 
     private function get(InstagramAccount $a, string $path, array $params): array
     {
         $token = $this->token($a);
-        if (! $token || $a->provider !== 'facebook' || $a->connectionStatus() !== 'connected' || config('services.instagram.version') !== 'v24.0'
-            || ! preg_match('/^[1-9]\d{0,31}$/D', $a->facebook_page_id ?? '')) {
+        if (! $token || ! InstagramCredentials::facebookGraph($a) || config('services.instagram.version') !== 'v24.0'
+            || ! preg_match('/^[1-9]\d{0,31}$/D', InstagramCredentials::dedicated($a) ? $a->instagram_user_id : ($a->facebook_page_id ?? ''))) {
             throw new RuntimeException('disconnected');
         }
         for ($attempt = 0; $attempt < 2; $attempt++) {

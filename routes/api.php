@@ -9,6 +9,7 @@ use App\Http\Controllers\InstagramInboxController;
 use App\Http\Controllers\InstagramMediaController;
 use App\Http\Controllers\InstagramMediaProxyController;
 use App\Http\Controllers\PublishingController;
+use App\Http\Controllers\UnifiedInstagramController;
 use App\Http\Middleware\RequireActiveUser;
 use Illuminate\Support\Facades\Route;
 
@@ -27,6 +28,11 @@ Route::prefix('v1/instagram')->controller(InstagramAccountController::class)
     ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store'])
     ->group(function (): void {
         Route::get('status', 'status');
+        Route::prefix('connection')->middleware(['can:administrator', 'throttle:10,1,instagram-connection'])->group(function (): void {
+            foreach (['connect', 'promotion', 'verify', 'disconnect'] as $action) {
+                Route::post($action, [UnifiedInstagramController::class, $action]);
+            }
+        });
         Route::middleware(['can:administrator', 'throttle:5,1'])->group(function (): void {
             Route::post('discover', 'discover');
             Route::post('connect', 'connect');

@@ -74,7 +74,7 @@ final class InsightStore
                 }
                 ksort($values);
             } else {
-                $values = $this->buckets($row, $dimension, $account->access_token);
+                $values = $this->buckets($row, $dimension, InstagramCredentials::token($account, 'analytics'));
             }
             if (! $values) {
                 return [$dimension];
@@ -87,7 +87,7 @@ final class InsightStore
         foreach ($task['metrics'] as $name) {
             $row = $rows[$name] ?? [];
             if ($name === 'follows_and_unfollows') {
-                $flow = $this->buckets($row, 'follow_type', $account->access_token);
+                $flow = $this->buckets($row, 'follow_type', InstagramCredentials::token($account, 'analytics'));
                 $values['follows'] = $flow['FOLLOWER'] ?? null;
                 $values['unfollows'] = $flow['NON_FOLLOWER'] ?? null;
             } else {

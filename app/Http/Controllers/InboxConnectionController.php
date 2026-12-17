@@ -18,6 +18,8 @@ class InboxConnectionController extends Controller
         $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->first();
         abort_unless($a?->inboxReady(), 409, 'Connect a Facebook Page first.');
 
+        abort_if($a->unified_login, 409, 'Manage access in Instagram Account Connection.');
+
         return $a;
     }
 

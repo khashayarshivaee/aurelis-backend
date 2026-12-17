@@ -3,6 +3,7 @@
 namespace App\Services\Instagram;
 
 use App\Models\InstagramAccount;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use SensitiveParameter;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -17,18 +18,32 @@ class MetaClient
 
     public function publishing(InstagramAccount $account, string $path, #[SensitiveParameter] array $params): array
     {
-        $host = match ($account->provider) {
-            'facebook' => 'graph.facebook.com','instagram' => 'graph.instagram.com'
-        };
+        $host = InstagramCredentials::facebookGraph($account) ? 'graph.facebook.com' : 'graph.instagram.com';
         if (! preg_match('~^(?:me|[1-9][0-9]{0,31})(?:/(?:media|media_publish|content_publishing_limit))?$~D', $path)) {
             throw new HttpException(422, 'Invalid publishing target.');
         }
 
-        // The publishing endpoint references require the Facebook User credential.
-        $credential = $account->provider === 'facebook' ? $account->publishing_token : $account->access_token;
-        abort_unless($credential, 422, 'Reconnect with publishing access.');
+        try {
+            InstagramCredentials::ensureCurrent($account);
+            $credential = InstagramCredentials::token($account, 'publishing');
 
-        return $this->request($host, $path, $credential, $params, str_ends_with($path, '/media') || str_ends_with($path, '/media_publish'));
+            return $this->request($host, $path, $credential, $params, str_ends_with($path, '/media') || str_ends_with($path, '/media_publish'));
+        } catch (VerificationFailed $e) {
+            if ($e->reason !== 'permission_denied' || str_ends_with($path, '/content_publishing_limit')) {
+                InstagramCapabilities::failure($account, 'publishing', $e->reason);
+            }
+            throw $e;
+        }
+    }
+
+    public function listProbe(string $path, #[SensitiveParameter] string $token, array $query): array
+    {
+        $result = $this->request('graph.facebook.com', $path, $token, $query, inventory: true);
+        if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
+            throw new HttpException(502, 'Invalid capability response.');
+        }
+
+        return $result;
     }
 
     private function request(string $host, string $path, #[SensitiveParameter] string $token, #[SensitiveParameter] array $query, bool $post = false, bool $inventory = false): array
@@ -44,6 +59,8 @@ class MetaClient
                 ->timeout(str_ends_with($path, '/insights') ? min(30, max(1, config('services.instagram.timeout'))) : max(1, config('services.instagram.timeout')));
             $url = "https://{$host}/{$version}/{$path}";
             $response = $post ? $request->asForm()->post($url, $query) : $request->get($url, $query);
+        } catch (ConnectionException) {
+            throw new HttpException(503, 'Instagram network connection failed.', headers: ['X-Instagram-Failure' => 'network']);
         } catch (Throwable) {
             // Do not propagate an HTTP exception with credentials or provider diagnostics.
             throw new HttpException(503, 'Instagram verification is temporarily unavailable.');
@@ -55,11 +72,11 @@ class MetaClient
         if ($response->status() === 429 || in_array($code, [4, 17, 32, 613, 80002], true)) {
             throw new HttpException(503, 'Instagram is limiting requests. Try again later.', headers: ['Retry-After' => '60']);
         }
-        if (in_array($response->status(), [400, 401, 403], true)) {
+        if (in_array($response->status(), [400, 401, 403], true) || ($response->successful() && $response->json('error') !== null)) {
             throw match (true) {
                 $code === 190 && $response->json('error.error_subcode') === 463 => new VerificationFailed('token_expired', 'The Instagram token has expired.', $code),
-                in_array($code, [102, 190], true) => new VerificationFailed('token_rejected', 'Instagram rejected the access token.', $code),
-                $code === 10 || ($code >= 200 && $code < 300) => new VerificationFailed('permission_denied', 'Instagram denied access to the profile.', $code),
+                in_array($code, [102, 190], true) || $response->status() === 401 => new VerificationFailed('token_rejected', 'Instagram rejected the access token.', $code),
+                $code === 10 || ($code >= 200 && $code < 300) || $response->status() === 403 => new VerificationFailed('permission_denied', 'Instagram denied access to the profile.', $code),
                 default => new VerificationFailed('provider_rejected', 'Instagram could not verify these credentials.', $code),
             };
         }
@@ -88,9 +105,10 @@ class MetaClient
 
     public function confirmMediaCount(InstagramAccount $account, int $count): void
     {
-        $facebook = $account->provider === 'facebook';
+        $facebook = InstagramCredentials::facebookGraph($account);
         $field = $facebook ? 'id' : 'user_id';
-        $profile = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $facebook ? $account->instagram_user_id : 'me', $account->access_token, ['fields' => $field.',media_count'], inventory: true);
+        InstagramCredentials::ensureCurrent($account);
+        $profile = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $facebook ? $account->instagram_user_id : 'me', InstagramCredentials::token($account, 'media'), ['fields' => $field.',media_count'], inventory: true);
         if ((string) ($profile[$field] ?? '') !== $account->instagram_user_id || ($profile['media_count'] ?? null) !== $count) {
             throw new HttpException(502, 'Unable to confirm complete media inventory.');
         }
@@ -102,7 +120,7 @@ class MetaClient
         if (! in_array($account->provider, ['facebook', 'instagram'], true)) {
             throw new HttpException(422, 'Unknown Instagram login method.');
         }
-        $facebook = $account->provider === 'facebook';
+        $facebook = InstagramCredentials::facebookGraph($account);
         $id = $album ?? $account->instagram_user_id;
         if (! preg_match('/^[1-9][0-9]{0,31}$/D', $id)) {
             throw new HttpException(502, 'Invalid media identity.');
@@ -117,7 +135,8 @@ class MetaClient
         $expected = null;
         $received = 0;
         do {
-            $result = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, $account->access_token, $query, inventory: true);
+            InstagramCredentials::ensureCurrent($account);
+            $result = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, InstagramCredentials::token($account, 'media'), $query, inventory: true);
             if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
                 throw new HttpException(502, 'Invalid media response.');
             }
@@ -147,7 +166,7 @@ class MetaClient
             }
             $cursor = $paging['cursors']['after'] ?? null;
             if (! is_string($cursor) || ! preg_match('/^[a-zA-Z0-9._~+\/=-]{1,2048}$/D', $cursor)
-                || str_contains($cursor, '..') || isset($seen[$cursor]) || str_contains($cursor, $account->access_token)) {
+                || str_contains($cursor, '..') || isset($seen[$cursor]) || str_contains($cursor, InstagramCredentials::token($account, 'media'))) {
                 throw new HttpException(502, 'Invalid media cursor.');
             }
             $seen[$cursor] = true;
@@ -160,13 +179,9 @@ class MetaClient
         if (! preg_match('/^[1-9][0-9]{0,31}$/D', $id)) {
             throw new HttpException(422, 'Invalid Insights identifier.');
         }
-        $host = match ($account->provider) {
-            'instagram' => 'graph.instagram.com',
-            'facebook' => 'graph.facebook.com',
-            default => throw new HttpException(422, 'Invalid provider.'),
-        };
+        $host = InstagramCredentials::facebookGraph($account) ? 'graph.facebook.com' : 'graph.instagram.com';
         // Queries cover one bounded window. Meta's previous/next URLs often refer to adjacent windows.
-        $result = $this->request($host, $id.'/insights', $account->access_token, $query);
+        $result = $this->request($host, $id.'/insights', InstagramCredentials::token($account, 'analytics'), $query);
         if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
             throw new HttpException(502, 'Invalid Insights response.');
         }
@@ -174,12 +189,19 @@ class MetaClient
         return $result['data'];
     }
 
-    public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook): array
+    public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook, bool $optional = false): array
     {
         $fields = 'id,username,biography,profile_picture_url,followers_count,follows_count,media_count';
-        $data = $facebook
-            ? $this->facebook($userId, $token, ['fields' => $fields])
-            : $this->request('graph.instagram.com', 'me', $token, ['fields' => 'user_id,'.$fields]);
+        try {
+            $data = $facebook
+                ? $this->facebook($userId, $token, ['fields' => $fields])
+                : $this->request('graph.instagram.com', 'me', $token, ['fields' => 'user_id,'.$fields]);
+        } catch (VerificationFailed $e) {
+            if (! $optional || $e->providerCode !== 100) {
+                throw $e;
+            }
+            $data = $this->facebook($userId, $token, ['fields' => 'id,username']);
+        }
         $id = $data[$facebook ? 'id' : 'user_id'] ?? null;
         $username = $data['username'] ?? null;
         if ((! is_string($id) && ! is_int($id)) || ! preg_match('/^[1-9][0-9]{0,31}$/D', (string) $id) || (string) $id === $token || ! is_string($username) || ! preg_match('/^[A-Za-z0-9._]{1,30}$/D', $username) || str_contains($username, $token)) {
@@ -207,6 +229,6 @@ class MetaClient
             && preg_match('~^https://[a-z0-9.-]+\.(?:cdninstagram\.com|fbcdn\.net)/~i', $url)
             && ! str_contains(strtolower(urldecode($url)), 'access_token') ? $url : null;
 
-        return $profile;
+        return $optional ? array_filter($profile, fn ($value) => $value !== null && $value !== '') : $profile;
     }
 }

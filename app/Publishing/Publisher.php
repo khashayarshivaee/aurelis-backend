@@ -6,6 +6,7 @@ use App\Jobs\PublishInstagram;
 use App\Models\InstagramAccount;
 use App\Models\InstagramPublication;
 use App\Models\User;
+use App\Services\Instagram\InstagramCredentials;
 use App\Services\Instagram\MediaSync;
 use App\Services\Instagram\VerificationFailed;
 use Illuminate\Support\Facades\DB;
@@ -54,7 +55,7 @@ final class Publisher
         try {
             $this->advance($p, $a);
         } catch (Throwable $e) {
-            $storyRejected = $a->provider === 'facebook' && $p->type === 'story' && $e instanceof VerificationFailed
+            $storyRejected = InstagramCredentials::facebookGraph($a) && $p->type === 'story' && $e instanceof VerificationFailed
                 && in_array($e->reason, ['permission_denied', 'provider_rejected'], true);
             if ($p->publish_requested_at) {
                 $this->review($p, $storyRejected);
@@ -149,7 +150,7 @@ final class Publisher
         // Commit the irreversible boundary before making the request. A crash afterwards requires review.
         $won = DB::transaction(function () use ($p): bool {
             $current = InstagramAccount::lockForUpdate()->findOrFail($p->instagram_account_id);
-            abort_unless($this->matches($p, $current) && $current->getRawOriginal('access_token') === $p->account->getRawOriginal('access_token'), 422, 'Connection changed before publication.');
+            abort_unless($this->matches($p, $current) && InstagramCredentials::generation($current) === InstagramCredentials::generation($p->account), 422, 'Connection changed before publication.');
             if (! InstagramPublication::whereKey($p->id)->where('status', 'processing')->whereNull('publish_requested_at')->update(['publish_requested_at' => now()])) {
                 return false;
             }

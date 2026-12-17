@@ -35,6 +35,7 @@ final class InboxSync
 
     public function start(InstagramAccount $a, string $mode, ?int $id): void
     {
+        abort_unless(InstagramCapabilities::allows($a, 'inbox'), 409, 'Verify Instagram messaging access.');
         $driver = config('queue.connections.'.config('queue.default').'.driver');
         abort_unless(in_array($driver, ['redis', 'database', 'sqs', 'beanstalkd'], true), 503, 'An asynchronous worker is required.');
         $job = DB::transaction(function () use ($a, $mode, $id) {
@@ -273,6 +274,7 @@ final class InboxSync
                 return;
             }
             if ($a?->inboxGeneration() === $job->key && in_array($state, ['token_rejected', 'permission_denied', 'account_mismatch'], true)) {
+                InstagramCapabilities::failure($a, 'inbox', $state);
                 $a->inbox_access_failed = true;
                 $a->saveOrFail();
             }

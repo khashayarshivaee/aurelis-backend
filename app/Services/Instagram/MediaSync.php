@@ -19,7 +19,7 @@ final class MediaSync
 
     private function key(InstagramAccount $account): string
     {
-        return 'ig-media:'.$account->id.':'.hash('sha256', $account->provider.':'.$account->instagram_user_id.':'.$account->getRawOriginal('access_token'));
+        return 'ig-media:'.$account->id.':'.hash('sha256', $account->provider.':'.$account->instagram_user_id.':'.InstagramCredentials::generation($account));
     }
 
     public function status(?InstagramAccount $account): array
@@ -27,11 +27,12 @@ final class MediaSync
         $state = $account ? Cache::get($this->key($account), []) : [];
 
         return $state + ['state' => 'idle', 'processed' => 0, 'connection' => $account?->connectionStatus() ?? 'disconnected',
-            'total' => $account?->activeMedia()->count() ?? 0, 'last_synced_at' => $account?->media_synced_at?->toISOString()];
+            'refresh_allowed' => $account && InstagramCapabilities::allows($account, 'media'), 'total' => $account?->activeMedia()->count() ?? 0, 'last_synced_at' => $account?->media_synced_at?->toISOString()];
     }
 
     public function start(InstagramAccount $account, bool $incremental = false): void
     {
+        abort_unless(InstagramCapabilities::allows($account, 'media'), 409, 'Verify Instagram media access.');
         $key = $this->key($account);
         $lock = Cache::lock($key.':lock', 1200);
         if (! $lock->get()) {
@@ -71,7 +72,7 @@ final class MediaSync
             $posts = [];
             $complete = true;
             $albums = [];
-            $token = $account->access_token;
+            $token = InstagramCredentials::token($account, 'media');
             // Do not hold database locks across network calls. Commit only after every page succeeds.
             foreach ($this->client->mediaPages($account) as $page) {
                 $normalized = array_map(fn ($row) => $this->normalizer->normalize($row, $token), $page);
@@ -126,13 +127,20 @@ final class MediaSync
                 $now = now();
                 $scope = ['instagram_account_id' => $account->id, 'instagram_user_id' => $account->instagram_user_id, 'provider' => $account->provider];
                 foreach (array_chunk($posts, 50) as $chunk) {
+                    if ($account->unified_login) {
+                        $existing = $account->media()->whereIn('media_id', array_column($chunk, 'media_id'))->get()->keyBy('media_id');
+                        foreach ($chunk as $index => $post) {
+                            $chunk[$index] = $this->preserveFields($post, $existing->get($post['media_id']));
+                        }
+                    }
                     InstagramMedia::upsert(array_map(fn ($post) => $post + $scope + ['synced_at' => $now, 'unavailable_at' => null], $chunk), [...array_keys($scope), 'media_id']);
                 }
                 $parents = $account->activeMedia()->whereIn('media_id', array_map('strval', array_keys($albums)))->pluck('id', 'media_id');
                 foreach ($albums as $id => $children) {
                     $rows = [];
+                    $existing = $account->unified_login ? InstagramMediaChild::where('instagram_media_id', $parents[$id])->get()->keyBy('media_id') : collect();
                     foreach (array_values($children) as $position => $child) {
-                        $rows[] = $child + ['instagram_media_id' => $parents[$id], 'position' => $position, 'synced_at' => $now];
+                        $rows[] = $this->preserveFields($child, $existing->get($child['media_id'])) + ['instagram_media_id' => $parents[$id], 'position' => $position, 'synced_at' => $now];
                     }
                     InstagramMediaChild::upsert($rows, ['instagram_media_id', 'media_id']);
                 }
@@ -147,13 +155,14 @@ final class MediaSync
             });
             $state = 'success';
         } catch (VerificationFailed $e) {
+            InstagramCapabilities::failure($account, 'media', $e->reason);
             $state = match ($e->reason) {
                 'token_expired' => 'expired',
-                'token_rejected', 'permission_denied' => 'revoked',
+                'token_rejected' => 'revoked','permission_denied' => $account->unified_login ? 'failed' : 'revoked',
                 default => 'failed',
             };
-            if (in_array($state, ['expired', 'revoked'], true)) {
-                InstagramAccount::whereKey($account->id)->where('access_token', $account->getRawOriginal('access_token'))->update(['status' => $state]);
+            if (! $account->unified_login && in_array($state, ['expired', 'revoked'], true)) {
+                InstagramAccount::whereKey($account->id)->where('unified_login', false)->where('access_token', $account->getRawOriginal('access_token'))->update(['status' => $state]);
             }
         } catch (HttpException $e) {
             $state = isset($e->getHeaders()['Retry-After']) ? 'rate_limited' : 'failed';
@@ -166,6 +175,22 @@ final class MediaSync
                 $lock->release();
             }
         }
+    }
+
+    private function preserveFields(array $incoming, InstagramMedia|InstagramMediaChild|null $existing): array
+    {
+        if ($existing) {
+            foreach ($incoming as $field => $value) {
+                if ($value === null || $value === '') {
+                    $incoming[$field] = $existing->getRawOriginal($field);
+                }
+            }
+            if ($existing instanceof InstagramMedia && $existing->kind === 'reel' && $incoming['media_type'] === 'VIDEO' && $incoming['media_product_type'] === 'REELS') {
+                $incoming['kind'] = 'reel';
+            }
+        }
+
+        return $incoming;
     }
 
     private function checkConnection(InstagramAccount $account, SyncInstagramMedia $job): void

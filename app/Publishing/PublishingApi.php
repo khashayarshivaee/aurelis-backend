@@ -5,6 +5,8 @@ namespace App\Publishing;
 use App\Models\InstagramAccount;
 use App\Models\InstagramPublication;
 use App\Models\PublicationAsset;
+use App\Services\Instagram\InstagramCapabilities;
+use App\Services\Instagram\InstagramCredentials;
 use App\Services\Instagram\MetaClient;
 use App\Services\Instagram\VerificationFailed;
 use Illuminate\Support\Facades\URL;
@@ -17,12 +19,12 @@ final class PublishingApi
     public function capabilities(InstagramAccount $a): array
     {
         abort_unless($a->connectionStatus() === 'connected' && config('services.instagram.version') === 'v24.0', 422, 'Check the connection and supported Graph version (v24.0).');
-        $fb = $a->provider === 'facebook';
+        $fb = InstagramCredentials::facebookGraph($a);
         $id = $a->instagram_user_id;
         abort_unless($fb || $a->provider === 'instagram', 422, 'Unknown connection.');
         try {
             if ($fb) {
-                abort_unless($a->publishing_token, 422, 'Reconnect Facebook with instagram_content_publish access.');
+                abort_unless($a->unified_login ? InstagramCapabilities::allows($a, 'publishing') : $a->getRawOriginal('publishing_token'), 422, 'Reconnect Facebook with instagram_content_publish access.');
                 $profile = $this->client->publishing($a, $id, ['fields' => 'id,username']);
                 abort_unless((string) ($profile['id'] ?? '') === $id && is_string($profile['username'] ?? null) && trim($profile['username']) !== '', 422, 'Verify the connected professional account.');
                 // Facebook Login does not expose account_type here. Meta enforces Story eligibility.

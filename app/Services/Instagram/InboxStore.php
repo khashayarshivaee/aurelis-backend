@@ -42,7 +42,7 @@ final class InboxStore
     public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages): int
     {
         $other = $this->participant($a, $row);
-        $identity = ['instagram_account_id' => $a->id, 'instagram_user_id' => $a->instagram_user_id, 'facebook_page_id' => $a->facebook_page_id, 'participant_id' => $other['id']];
+        $identity = ['instagram_account_id' => $a->id, 'instagram_user_id' => $a->instagram_user_id, 'facebook_page_id' => $a->facebook_page_id ?? '', 'participant_id' => $other['id']];
         $contact = InstagramContact::where($identity)->first() ?? new InstagramContact;
         $contact->forceFill($identity + ['synced_at' => now()]);
         foreach (['name', 'username'] as $key) {
@@ -161,8 +161,7 @@ final class InboxStore
     {
         $decoded = rawurldecode($text);
 
-        return str_contains(strtolower($decoded), 'access_token') || str_contains($decoded, $a->access_token)
-            || ($a->inbox_access_token && str_contains($decoded, $a->inbox_access_token));
+        return str_contains(strtolower($decoded), 'access_token') || str_contains($decoded, InstagramCredentials::token($a, 'inbox'));
     }
 
     private function privateSource(InstagramAccount $a, #[\SensitiveParameter] mixed $url): ?string
@@ -176,6 +175,6 @@ final class InboxStore
 
     private function safeText(InstagramAccount $a, #[\SensitiveParameter] string $text): string
     {
-        return preg_replace('~https?://[^\s/]*(?:fbcdn\.net|cdninstagram\.com|graph\.facebook\.com)/\S+~iu', '[private media]', str_replace(array_filter([$a->access_token, $a->inbox_access_token]), '[redacted]', $text));
+        return preg_replace('~https?://[^\s/]*(?:fbcdn\.net|cdninstagram\.com|graph\.facebook\.com)/\S+~iu', '[private media]', str_replace(InstagramCredentials::token($a, 'inbox'), '[redacted]', $text));
     }
 }

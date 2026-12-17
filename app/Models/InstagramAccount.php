@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\Instagram\InstagramCredentials;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Model;
@@ -16,6 +17,7 @@ class InstagramAccount extends Model
     protected function casts(): array
     {
         return [
+            'unified_login' => 'boolean', 'connection_epoch' => 'integer', 'connection_snapshot' => 'array', 'connection_verified_at' => 'immutable_datetime',
             'access_token' => 'encrypted',
             'publishing_token' => 'encrypted',
             'inbox_access_token' => 'encrypted',
@@ -34,13 +36,20 @@ class InstagramAccount extends Model
 
     public function inboxReady(): bool
     {
+        if ($this->unified_login) {
+            return $this->connectionStatus() === 'connected' && $this->getRawOriginal('inbox_access_token');
+        }
+        if ($this->inbox_provider === 'unified' && $this->status !== 'disconnected' && $this->provider === 'facebook' && $this->facebook_page_id) {
+            return (bool) $this->getRawOriginal('inbox_access_token');
+        }
+
         return $this->provider === 'facebook' && $this->connectionStatus() === 'connected'
             && $this->facebook_page_id && $this->getRawOriginal('access_token');
     }
 
     public function inboxGeneration(): string
     {
-        return hash('sha256', implode(':', [$this->inboxScope(), $this->publishing_epoch, $this->getRawOriginal('access_token'), $this->inbox_connection_epoch, $this->inbox_provider]));
+        return hash('sha256', implode(':', [$this->inboxScope(), $this->publishing_epoch, InstagramCredentials::generation($this), $this->inbox_connection_epoch, $this->inbox_provider]));
     }
 
     public function setInboxCredential(#[\SensitiveParameter] ?string $token): void
@@ -81,6 +90,10 @@ class InstagramAccount extends Model
 
     public function connectionStatus(): string
     {
-        return $this->token_expires_at?->isPast() ? 'expired' : $this->status;
+        if ($this->status === 'disconnected') {
+            return 'disconnected';
+        }
+
+        return ($this->unified_login ? $this->inbox_token_expires_at : $this->token_expires_at)?->isPast() ? 'expired' : $this->status;
     }
 }

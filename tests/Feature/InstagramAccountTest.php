@@ -76,6 +76,8 @@ class InstagramAccountTest extends TestCase
         Http::fake(['graph.instagram.com/*' => Http::response(['user_id' => self::ID, 'username' => 'atelier', 'access_token' => $token])]);
         $this->postJson(self::CONNECT, $this->credentials + ['token_expires_at' => now()->addDay()->format('Y-m-d\TH:i:s.v\Z')])
             ->assertCreated()->assertExactJson(['data' => [
+                'method' => 'instagram', 'epoch' => 1, 'can_promote' => false, 'verified_at' => now()->toISOString(),
+                'capabilities' => ['analytics' => 'unverified', 'comments' => 'unverified', 'inbox' => 'unsupported', 'media' => 'unverified', 'profile' => 'available', 'publishing' => 'unverified', 'webhooks' => 'not_configured'],
                 'provider' => 'instagram', 'facebook_page_id' => null, 'facebook_page_name' => null, 'biography' => null, 'profile_picture_url' => null, 'followers_count' => null, 'follows_count' => null, 'media_count' => null,
                 'status' => 'connected', 'instagram_user_id' => self::ID, 'username' => 'atelier',
                 'token_expires_at' => null, 'last_synced_at' => now()->toISOString(),
