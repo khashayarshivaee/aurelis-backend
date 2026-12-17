@@ -2,10 +2,12 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\SendInstagramReplyRequest;
 use App\Models\InstagramAccount;
 use App\Models\InstagramConversation;
 use App\Models\InstagramMessage;
 use App\Models\InstagramMessageAttachment;
+use App\Services\Instagram\InboxReplies;
 use App\Services\Instagram\InboxSync;
 use App\Services\Instagram\MediaStream;
 use Illuminate\Database\Eloquent\Builder;
@@ -61,6 +63,7 @@ class InstagramInboxController extends Controller
                 'preview' => Str::limit($latest->body ?? match ($latest->content_kind) {
                     'unsupported' => 'Unsupported message',
                     'unknown' => 'Message unavailable',
+                    'attachment' => 'Attachment',
                     'share' => 'Shared media',
                     'story' => 'Story',
                     default => '',
@@ -105,11 +108,20 @@ class InstagramInboxController extends Controller
         return $a->only('id', 'kind', 'width', 'height') + ['message_id' => $a->instagram_message_id, 'preview_available' => $a->getRawOriginal('private_source') !== null];
     }
 
-    public function messages(Request $request, int $conversation): array
+    public function reply(SendInstagramReplyRequest $request, InboxReplies $replies, int $conversation): JsonResponse
     {
-        $query = $this->account()->conversations()->findOrFail($conversation)->messages()->with(['attachments' => fn ($q) => $q->orderBy('id')])->orderByDesc('sent_at')->orderByDesc('id');
+        $result = $replies->send($request, $conversation);
 
-        return $this->page($request, $query, fn (InstagramMessage $m) => $m->only('id', 'direction', 'body', 'sent_at', 'content_kind') + ['attachments' => $m->attachments->map($this->metadata(...))]);
+        return response()->json(['data' => $result], $result['status'] === 'blocked' ? 409 : 200);
+    }
+
+    public function messages(Request $request, InboxReplies $replies, int $conversation): array
+    {
+        $account = $this->account();
+        $thread = $account->conversations()->findOrFail($conversation);
+        $query = $thread->messages()->with(['attachments' => fn ($q) => $q->orderBy('id')])->orderByDesc('sent_at')->orderByDesc('id');
+
+        return $this->page($request, $query, fn (InstagramMessage $m) => $m->only('id', 'direction', 'body', 'sent_at', 'content_kind') + ['attachments' => $m->attachments->map($this->metadata(...))]) + ['eligibility' => $replies->eligibility($account, $thread), 'replies' => $replies->recent($thread, $request->user()->id)];
     }
 
     public function asset(Request $request, MediaStream $stream, int $conversation, ?int $attachment = null): Response

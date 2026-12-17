@@ -161,7 +161,7 @@ final class InboxSync
                 $other = $this->store->participant($a, $item);
                 $activity = $this->store->time($item['updated_time'] ?? null);
                 $existing = $known->get($hash);
-                if ($existing && $existing->contact->participant_id === $other['id'] && $existing->activity_at->gte($activity)) {
+                if ($existing && $existing->contact->participant_id === $other['id'] && ($existing->provider_activity_at ?? $existing->activity_at)->gte($activity)) {
                     $p['skipped']++;
                 } else {
                     $work['pending'][] = array_intersect_key($item, array_flip(['id', 'updated_time', 'participants']));

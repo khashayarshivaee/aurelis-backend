@@ -74,6 +74,7 @@ final class InboxStore
             'external_id' => $id,
             'external_hash' => $hash,
             'instagram_contact_id' => $contact->id,
+            'provider_activity_at' => $updated,
             'activity_at' => $thread->activity_at?->gt($updated) ? $thread->activity_at : $updated,
             'synced_at' => now(),
         ])->saveOrFail();
@@ -124,6 +125,9 @@ final class InboxStore
                 default => 'unknown',
             };
             $message->saveOrFail();
+            if (! $incoming) {
+                InboxReplies::reconcile($message);
+            }
             $inserted += (int) $message->wasRecentlyCreated;
             $seen = [];
             foreach ($item['attachments']['data'] ?? [] as $index => $file) {

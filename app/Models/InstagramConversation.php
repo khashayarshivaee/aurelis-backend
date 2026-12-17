@@ -11,7 +11,7 @@ class InstagramConversation extends Model
 {
     protected function casts(): array
     {
-        return ['activity_at' => 'immutable_datetime', 'synced_at' => 'immutable_datetime'];
+        return ['provider_activity_at' => 'immutable_datetime', 'activity_at' => 'immutable_datetime', 'synced_at' => 'immutable_datetime'];
     }
 
     public function contact(): BelongsTo

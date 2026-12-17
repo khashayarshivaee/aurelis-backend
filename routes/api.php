@@ -11,6 +11,7 @@ use App\Http\Controllers\InstagramMediaProxyController;
 use App\Http\Controllers\PublishingController;
 use App\Http\Controllers\UnifiedInstagramController;
 use App\Http\Middleware\RequireActiveUser;
+use App\Services\Instagram\ReplyMedia;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1/auth')->controller(AuthController::class)->group(function (): void {
@@ -95,6 +96,7 @@ Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
         });
         Route::get('conversations', 'index');
         Route::get('conversations/{conversation}', 'show');
+        Route::post('conversations/{conversation}/messages', 'reply')->middleware('throttle:20,1,inbox-send');
         Route::get('conversations/{conversation}/messages', 'messages');
         Route::get('conversations/{conversation}/contact', 'contact');
         Route::get('conversations/{conversation}/media', 'media');
@@ -104,3 +106,6 @@ Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
         Route::get('sync-status', 'status');
         Route::post('sync', 'sync')->middleware('throttle:5,1,inbox-sync');
     });
+
+Route::get('v1/instagram/reply-media/{name}', [ReplyMedia::class, 'download'])
+    ->where('name', '[a-f0-9-]{36}\.[a-z0-9]{3,4}')->middleware('signed')->name('reply.media');

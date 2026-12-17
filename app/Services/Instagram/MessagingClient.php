@@ -142,6 +142,32 @@ final class MessagingClient
         return InstagramCredentials::token($a, 'inbox');
     }
 
+    // A write must never enter the read client's retry loop.
+    public function send(InstagramAccount $a, string $recipient, #[\SensitiveParameter] array $message): array
+    {
+        $response = Http::acceptJson()->withToken($this->token($a))->withoutRedirecting()
+            ->withOptions(config('services.instagram.inbox_ipv4') ? ['force_ip_resolve' => 'v4'] : [])
+            ->connectTimeout(max(1, min(10, config('services.instagram.connect_timeout'))))
+            ->timeout(max(1, min(40, config('services.instagram.inbox_timeout'))))
+            ->post('https://graph.facebook.com/'.config('services.instagram.version').'/'.$a->instagram_user_id.'/messages',
+                ['recipient' => ['id' => $recipient], 'message' => $message]);
+        $code = $response->json('error.code');
+        $id = $response->json('message_id');
+        if ($response->clientError() && is_int($code) && ! $id && $response->status() !== 408) {
+            return ['failed', match ($code) {
+                190,102 => 'token_rejected',
+                4,17,32,613,80002 => 'rate_limited',
+                10,200,230 => 'permission_denied',
+                default => 'rejected'
+            }, null];
+        }
+        if (! $id) {
+            return ['unknown', null, null];
+        }
+
+        return [$response->successful() && $response->json('recipient_id') === $recipient && ! $response->json('error') ? 'sent' : 'unknown', null, self::identifier($id)];
+    }
+
     private function get(InstagramAccount $a, string $path, array $params): array
     {
         $token = $this->token($a);
