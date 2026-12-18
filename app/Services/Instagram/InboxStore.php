@@ -39,12 +39,12 @@ final class InboxStore
     }
 
     // Caller holds the account row lock for this entire conversation snapshot.
-    public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages): int
+    public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages, bool $webhook = false): int
     {
         $other = $this->participant($a, $row);
         $identity = ['instagram_account_id' => $a->id, 'instagram_user_id' => $a->instagram_user_id, 'facebook_page_id' => $a->facebook_page_id ?? '', 'participant_id' => $other['id']];
         $contact = InstagramContact::where($identity)->first() ?? new InstagramContact;
-        $contact->forceFill($identity + ['synced_at' => now()]);
+        $contact->forceFill($identity + ['synced_at' => $webhook && $contact->exists ? $contact->synced_at : now()]);
         foreach (['name', 'username'] as $key) {
             $value = $profile[$key] ?? null;
             if (! is_string($value) || trim($value) === '') {
@@ -74,9 +74,10 @@ final class InboxStore
             'external_id' => $id,
             'external_hash' => $hash,
             'instagram_contact_id' => $contact->id,
-            'provider_activity_at' => $updated,
+            // A webhook is not a complete provider snapshot. Keep incremental discovery eligible.
+            'provider_activity_at' => $webhook ? ($thread->provider_activity_at ?? $thread->activity_at ?? CarbonImmutable::createFromTimestampUTC(0)) : $updated,
             'activity_at' => $thread->activity_at?->gt($updated) ? $thread->activity_at : $updated,
-            'synced_at' => now(),
+            'synced_at' => $webhook && $thread->exists ? $thread->synced_at : now(),
         ])->saveOrFail();
 
         $known = $thread->messages()->with('attachments')
@@ -133,12 +134,17 @@ final class InboxStore
             foreach ($item['attachments']['data'] ?? [] as $index => $file) {
                 $kind = isset($file['image_data']) ? 'image' : (isset($file['video_data']) ? 'video' : 'file');
                 $metadata = $file[$kind.'_data'] ?? [];
-                $key = hash('sha256', $file['id'] ?? "slot:$index");
+                $key = hash('sha256', $webhook ? "webhook:$index" : ($file['id'] ?? "slot:$index"));
                 if (isset($seen[$key])) {
                     continue;
                 }
                 $seen[$key] = true;
-                $asset = $message->wasRecentlyCreated ? new InstagramMessageAttachment : ($message->attachments->firstWhere('external_hash', $key) ?? new InstagramMessageAttachment);
+                $asset = $message->wasRecentlyCreated ? null : $message->attachments->firstWhere('external_hash', $key);
+                // Webhook files have no Graph attachment ID. Promote the matching slot on first sync.
+                if (! $asset && ! $webhook && ! $message->wasRecentlyCreated) {
+                    $asset = $message->attachments->firstWhere('external_hash', hash('sha256', "webhook:$index"));
+                }
+                $asset ??= new InstagramMessageAttachment;
                 if ($asset->exists && $kind === 'file' && $asset->kind !== 'file') {
                     continue;
                 }

@@ -8,11 +8,15 @@ use App\Http\Controllers\InstagramAnalyticsController;
 use App\Http\Controllers\InstagramInboxController;
 use App\Http\Controllers\InstagramMediaController;
 use App\Http\Controllers\InstagramMediaProxyController;
+use App\Http\Controllers\InstagramWebhookController;
 use App\Http\Controllers\PublishingController;
 use App\Http\Controllers\UnifiedInstagramController;
 use App\Http\Middleware\RequireActiveUser;
 use App\Services\Instagram\ReplyMedia;
 use Illuminate\Support\Facades\Route;
+
+Route::get('v1/instagram/webhook', [InstagramWebhookController::class, 'verify']);
+Route::post('v1/instagram/webhook', [InstagramWebhookController::class, 'receive']);
 
 Route::prefix('v1/auth')->controller(AuthController::class)->group(function (): void {
     Route::post('login', 'login')->middleware('throttle:login');

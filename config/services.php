@@ -15,6 +15,12 @@ return [
     */
 
     'instagram' => [
+        'webhook' => [
+            'enabled' => env('INSTAGRAM_WEBHOOK_ENABLED', false) === true,
+            'secret' => env('META_APP_SECRET'),
+            'verify_token' => env('INSTAGRAM_WEBHOOK_VERIFY_TOKEN'),
+            'queue' => env('INSTAGRAM_WEBHOOK_QUEUE', 'instagram-webhooks'),
+        ],
         'inbox_timeout' => (int) env('INSTAGRAM_INBOX_TIMEOUT', 60),
         'inbox_ipv4' => (bool) env('INSTAGRAM_INBOX_IPV4', true),
         'proxy_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS', 24),

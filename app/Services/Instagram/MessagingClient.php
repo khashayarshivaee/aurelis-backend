@@ -33,6 +33,18 @@ final class MessagingClient
         return $this->page($a, self::identifier($id).'/conversations', ['platform' => 'instagram', 'fields' => 'id,updated_time,participants', 'limit' => $limit], $after);
     }
 
+    public function participantConversation(InstagramAccount $a, string $peer): array
+    {
+        $result = $this->get($a, self::identifier($a->instagram_user_id).'/conversations', [
+            'platform' => 'instagram', 'user_id' => self::identifier($peer), 'fields' => 'id,participants', 'limit' => 2,
+        ], 10);
+        if (count($result['data'] ?? []) !== 1 || isset($result['paging']['next']) || ! is_array($result['data'][0] ?? null)) {
+            throw new VerificationFailed('unavailable', 'Conversation not yet resolved.');
+        }
+
+        return $result['data'][0];
+    }
+
     public function conversation(InstagramAccount $a, string $id): array
     {
         $row = $this->get($a, self::identifier($id), ['fields' => 'id,updated_time,participants']);
@@ -168,7 +180,7 @@ final class MessagingClient
         return [$response->successful() && $response->json('recipient_id') === $recipient && ! $response->json('error') ? 'sent' : 'unknown', null, self::identifier($id)];
     }
 
-    private function get(InstagramAccount $a, string $path, array $params): array
+    private function get(InstagramAccount $a, string $path, array $params, ?int $timeout = null): array
     {
         $token = $this->token($a);
         if (! $token || ! InstagramCredentials::facebookGraph($a) || config('services.instagram.version') !== 'v24.0'
@@ -186,8 +198,8 @@ final class MessagingClient
             try {
                 $response = Http::acceptJson()->withToken($token)->withoutRedirecting()
                     ->withOptions(config('services.instagram.inbox_ipv4') ? ['force_ip_resolve' => 'v4'] : [])
-                    ->connectTimeout(max(1, config('services.instagram.connect_timeout')))
-                    ->timeout(max(1, config('services.instagram.inbox_timeout')))
+                    ->connectTimeout($timeout ? min(5, max(1, config('services.instagram.connect_timeout'))) : max(1, config('services.instagram.connect_timeout')))
+                    ->timeout($timeout ?? max(1, config('services.instagram.inbox_timeout')))
                     ->get('https://graph.facebook.com/'.config('services.instagram.version').'/'.$path, $params);
             } catch (ConnectionException) {
                 continue;

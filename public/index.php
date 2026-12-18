@@ -17,4 +17,11 @@ require __DIR__.'/../vendor/autoload.php';
 /** @var Application $app */
 $app = require_once __DIR__.'/../bootstrap/app.php';
 
+// Laravel decodes JSON during capture. Keep this callback opaque until its HMAC passes.
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+    && rtrim(rawurldecode(explode('?', $_SERVER['REQUEST_URI'] ?? '', 2)[0]), '/') === '/api/v1/instagram/webhook') {
+    $_SERVER['CONTENT_TYPE'] = 'application/octet-stream';
+    unset($_SERVER['HTTP_CONTENT_TYPE']);
+}
+
 $app->handleRequest(Request::capture());
