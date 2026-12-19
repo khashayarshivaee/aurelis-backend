@@ -7,6 +7,7 @@ use App\Models\InstagramAccount;
 use App\Models\InstagramConversation;
 use App\Models\InstagramMessage;
 use App\Models\InstagramMessageAttachment;
+use App\Services\Instagram\InboxRealtime;
 use App\Services\Instagram\InboxReplies;
 use App\Services\Instagram\InboxSync;
 use App\Services\Instagram\MediaStream;
@@ -90,7 +91,7 @@ class InstagramInboxController extends Controller
             $query->whereHas('contact', fn ($q) => $q->whereRaw("(username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!')", [$term, $term]));
         }
 
-        return $this->page($request, $query->orderByDesc('activity_at')->orderByDesc('id'), $this->summary(...));
+        return $this->page($request, $query->orderByDesc('activity_at')->orderByDesc('id'), $this->summary(...)) + ['realtime' => InboxRealtime::settings($query->getParent())];
     }
 
     public function show(Request $request, int $conversation): array
@@ -119,7 +120,14 @@ class InstagramInboxController extends Controller
     {
         $account = $this->account();
         $thread = $account->conversations()->findOrFail($conversation);
-        $query = $thread->messages()->with(['attachments' => fn ($q) => $q->orderBy('id')])->orderByDesc('sent_at')->orderByDesc('id');
+        $query = $thread->messages()->with(['attachments' => fn ($q) => $q->orderBy('id')]);
+        $after = $request->validate(['after_id' => 'sometimes|integer|min:1'])['after_id'] ?? null;
+        if ($after) {
+            // Delivery order is independent of the provider timestamp. Catch up by local insertion ID.
+            $query->where('id', '>', $after)->orderBy('id');
+        } else {
+            $query->orderByDesc('sent_at')->orderByDesc('id');
+        }
 
         return $this->page($request, $query, fn (InstagramMessage $m) => $m->only('id', 'direction', 'body', 'sent_at', 'content_kind') + ['attachments' => $m->attachments->map($this->metadata(...))]) + ['eligibility' => $replies->eligibility($account, $thread), 'replies' => $replies->recent($thread, $request->user()->id)];
     }
@@ -155,10 +163,15 @@ class InstagramInboxController extends Controller
         $input = $request->validate(['through_id' => 'required|integer|min:1']);
 
         return DB::transaction(function () use ($request, $conversation, $input) {
-            $thread = $this->account()->conversations()->lockForUpdate()->findOrFail($conversation);
+            $account = $this->account();
+            $thread = $account->conversations()->lockForUpdate()->findOrFail($conversation);
             $id = $thread->messages()->findOrFail($input['through_id'])->id;
             $key = ['user_id' => $request->user()->id, 'instagram_conversation_id' => $thread->id];
-            $id = max($id, (int) DB::table('instagram_conversation_reads')->where($key)->value('through_id'));
+            $previous = (int) DB::table('instagram_conversation_reads')->where($key)->value('through_id');
+            if ($id > $previous) {
+                DB::afterCommit(fn () => app(InboxRealtime::class)->notify($account->id, $thread->id, 'read'));
+            }
+            $id = max($id, $previous);
             DB::table('instagram_conversation_reads')->updateOrInsert($key, ['through_id' => $id, 'read_at' => now()]);
 
             return ['data' => ['through_id' => $id]];

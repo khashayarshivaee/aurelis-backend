@@ -15,6 +15,12 @@ return [
     */
 
     'instagram' => [
+        'realtime' => [
+            'enabled' => env('INSTAGRAM_REALTIME_ENABLED', false) === true,
+            'host' => env('REVERB_PUBLIC_HOST', 'localhost'),
+            'port' => (int) env('REVERB_PUBLIC_PORT', 443),
+            'tls' => env('REVERB_PUBLIC_TLS', true) === true,
+        ],
         'webhook' => [
             'enabled' => env('INSTAGRAM_WEBHOOK_ENABLED', false) === true,
             'secret' => env('META_APP_SECRET'),

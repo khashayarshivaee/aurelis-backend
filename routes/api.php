@@ -12,6 +12,7 @@ use App\Http\Controllers\InstagramWebhookController;
 use App\Http\Controllers\PublishingController;
 use App\Http\Controllers\UnifiedInstagramController;
 use App\Http\Middleware\RequireActiveUser;
+use App\Services\Instagram\InboxRealtime;
 use App\Services\Instagram\ReplyMedia;
 use Illuminate\Support\Facades\Route;
 
@@ -98,6 +99,7 @@ Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
             Route::post('verify', [InboxConnectionController::class, 'verify']);
             Route::post('disconnect', [InboxConnectionController::class, 'disconnect']);
         });
+        Route::post('broadcasting/auth', [InboxRealtime::class, 'authorize'])->middleware('throttle:15,1,inbox-channel');
         Route::get('conversations', 'index');
         Route::get('conversations/{conversation}', 'show');
         Route::post('conversations/{conversation}/messages', 'reply')->middleware('throttle:20,1,inbox-send');

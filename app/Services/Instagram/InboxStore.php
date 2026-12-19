@@ -8,6 +8,7 @@ use App\Models\InstagramConversation;
 use App\Models\InstagramMessage;
 use App\Models\InstagramMessageAttachment;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 final class InboxStore
@@ -162,6 +163,10 @@ final class InboxStore
                 $asset->private_source = $this->privateSource($a, $source) ?? $asset->private_source;
                 $asset->saveOrFail();
             }
+        }
+
+        if (! $webhook && $inserted && config('services.instagram.realtime.enabled')) {
+            DB::afterCommit(fn () => app(InboxRealtime::class)->notify($a->id, $thread->id, 'summary'));
         }
 
         return $inserted;

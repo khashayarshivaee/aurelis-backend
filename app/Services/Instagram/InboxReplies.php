@@ -2,6 +2,7 @@
 
 namespace App\Services\Instagram;
 
+use App\Events\InstagramMessageReceived;
 use App\Http\Requests\SendInstagramReplyRequest;
 use App\Models\InstagramAccount;
 use App\Models\InstagramConversation;
@@ -174,6 +175,7 @@ final class InboxReplies
                     $thread->provider_activity_at ??= $thread->activity_at;
                     $thread->activity_at = max($thread->activity_at, now());
                     $thread->saveOrFail();
+                    event(new InstagramMessageReceived($a->id, $thread->id, $message->id, 'outgoing'));
                 }
             } elseif (! $same) {
                 $status = 'unknown';
