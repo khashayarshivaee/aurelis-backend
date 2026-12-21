@@ -16,11 +16,11 @@ final class InboxStore
     public function participant(InstagramAccount $a, array $row): array
     {
         $participants = $row['participants']['data'] ?? [];
-        if (! is_array($participants) || count($participants) !== 2) {
+        if (! is_array($participants) || count($participants) !== 2 || ! empty($row['participants']['paging']['next'])) {
             throw new RuntimeException('invalid_participants');
         }
         $other = array_values(array_filter($participants, fn ($p) => ($p['id'] ?? null) !== $a->instagram_user_id));
-        if (count($other) !== 1 || ! preg_match('/^[1-9]\d{0,31}$/D', $other[0]['id'] ?? '')) {
+        if (count($other) !== 1 || ! is_string($other[0]['id'] ?? null) || ! preg_match('/^[1-9]\d{0,31}$/D', $other[0]['id'] ?? '')) {
             throw new RuntimeException('invalid_participants');
         }
 
@@ -39,8 +39,20 @@ final class InboxStore
         return CarbonImmutable::parse($value, 'UTC')->utc()->startOfSecond();
     }
 
+    public function incoming(InstagramAccount $a, string $peer, #[\SensitiveParameter] array $item): bool
+    {
+        $from = $item['from']['id'] ?? null;
+        $incoming = $from === $peer;
+        $to = $item['to']['data'] ?? [];
+        if ((! $incoming && $from !== $a->instagram_user_id) || count($to) !== 1 || ($to[0]['id'] ?? null) !== ($incoming ? $a->instagram_user_id : $peer)) {
+            throw new RuntimeException('invalid_participants');
+        }
+
+        return $incoming;
+    }
+
     // Caller holds the account row lock for this entire conversation snapshot.
-    public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages, bool $webhook = false): int
+    public function save(InstagramAccount $a, array $row, array $profile, #[\SensitiveParameter] array $messages, bool $webhook = false, bool $recovery = false, ?int $liveSince = null): int
     {
         $other = $this->participant($a, $row);
         $identity = ['instagram_account_id' => $a->id, 'instagram_user_id' => $a->instagram_user_id, 'facebook_page_id' => $a->facebook_page_id ?? '', 'participant_id' => $other['id']];
@@ -76,7 +88,7 @@ final class InboxStore
             'external_hash' => $hash,
             'instagram_contact_id' => $contact->id,
             // A webhook is not a complete provider snapshot. Keep incremental discovery eligible.
-            'provider_activity_at' => $webhook ? ($thread->provider_activity_at ?? $thread->activity_at ?? CarbonImmutable::createFromTimestampUTC(0)) : $updated,
+            'provider_activity_at' => ($webhook || $recovery) ? ($thread->provider_activity_at ?? $thread->activity_at ?? CarbonImmutable::createFromTimestampUTC(0)) : $updated,
             'activity_at' => $thread->activity_at?->gt($updated) ? $thread->activity_at : $updated,
             'synced_at' => $webhook && $thread->exists ? $thread->synced_at : now(),
         ])->saveOrFail();
@@ -86,14 +98,22 @@ final class InboxStore
             ->get()->keyBy('external_hash');
         $inserted = 0;
         foreach ($messages as $item) {
-            $from = $item['from']['id'] ?? null;
-            $incoming = $from === $other['id'];
-            $to = $item['to']['data'] ?? [];
-            if ((! $incoming && $from !== $a->instagram_user_id) || count($to) !== 1 || ($to[0]['id'] ?? null) !== ($incoming ? $a->instagram_user_id : $other['id'])) {
-                throw new RuntimeException('invalid_participants');
-            }
+            $incoming = $this->incoming($a, $other['id'], $item);
             $key = hash('sha256', $item['id']);
             $message = $known->get($key) ?? new InstagramMessage;
+            if ($recovery && $message->exists) {
+                if ($message->direction !== ($incoming ? 'incoming' : 'outgoing')) {
+                    throw new RuntimeException('invalid_participants');
+                }
+                if (! $incoming) {
+                    InboxReplies::reconcile($message);
+                }
+
+                continue;
+            }
+            if ($recovery) {
+                $message->historical = $liveSince === null || $this->time($item['created_time'])->timestamp < $liveSince;
+            }
             $message->forceFill([
                 'instagram_conversation_id' => $thread->id,
                 'external_id' => $item['id'],
@@ -165,7 +185,7 @@ final class InboxStore
             }
         }
 
-        if (! $webhook && $inserted && config('services.instagram.realtime.enabled')) {
+        if (! $webhook && ! $recovery && $inserted && config('services.instagram.realtime.enabled')) {
             DB::afterCommit(fn () => app(InboxRealtime::class)->notify($a->id, $thread->id, 'summary'));
         }
 

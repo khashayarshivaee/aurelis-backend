@@ -5,7 +5,9 @@ namespace App\Services\Instagram;
 use App\Jobs\ProcessInstagramWebhook;
 use App\Models\InstagramAccount;
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
@@ -15,7 +17,7 @@ use function Illuminate\Support\defer;
 
 final class InstagramWebhooks
 {
-    private const LIMIT = 5;
+    private const LIMIT = 10;
 
     public function __construct(private WebhookMessage $messages) {}
 
@@ -214,10 +216,13 @@ final class InstagramWebhooks
     private function account(object $event, bool $lock = false): InstagramAccount
     {
         $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->when($lock, fn ($q) => $q->lockForUpdate())->find($event->instagram_account_id);
-        if (! self::configured() || ! self::connected($a) || $a->inboxGeneration() !== $event->generation) {
+        if (! self::configured() || ! $a || $a->status === 'disconnected' || $a->inboxGeneration() !== $event->generation) {
             throw new VerificationFailed('account_mismatch', 'Connection changed.');
         }
         InstagramCredentials::token($a, 'inbox');
+        if (! self::connected($a)) {
+            throw new VerificationFailed('permission_denied', 'Check messaging access.');
+        }
 
         return $a;
     }
@@ -243,6 +248,9 @@ final class InstagramWebhooks
         }
         $lease = $row->where('status', 'processing')->where('attempts', $event->attempts);
         try {
+            if (CarbonImmutable::parse($event->received_at)->lte(now()->subDay())) {
+                throw new VerificationFailed('expired', 'Retention expired.');
+            }
             $account = $this->account($event);
             $payload = json_decode(Crypt::decryptString($event->payload), true, 40, JSON_THROW_ON_ERROR);
             $conversation = $this->messages->resolve($account, $payload['peer']);
@@ -255,9 +263,25 @@ final class InstagramWebhooks
                 (clone $lease)->update(['status' => 'processed', 'processed_at' => now(), 'error' => null, 'payload' => null, 'available_at' => null]);
             }, 3);
         } catch (Throwable $e) {
-            $reason = $e instanceof VerificationFailed ? $e->reason : 'temporary';
-            $retry = $event->attempts < self::LIMIT && in_array($reason, ['temporary', 'rate_limited', 'unavailable'], true);
-            $delay = max(30 * 2 ** ($event->attempts - 1), $e instanceof VerificationFailed ? ($e->retryAfter ?? 0) : 0);
+            $reason = match (true) {
+                $e instanceof VerificationFailed => $e->reason,
+                $e instanceof DecryptException, $e instanceof \JsonException => 'invalid_message',
+                $e->getMessage() === 'account_changed' => 'account_mismatch',
+                $e->getMessage() === 'invalid_page' => 'unresolved',
+                in_array($e->getMessage(), ['unavailable', 'incomplete'], true) => 'unavailable',
+                $e->getMessage() === 'invalid_identifier' => 'invalid_message',
+                default => 'temporary',
+            };
+            $retryable = in_array($reason, ['temporary', 'rate_limited', 'unavailable', 'no_match', 'unresolved', 'ambiguous', 'token_rejected', 'permission_denied'], true);
+            $retry = $retryable && $event->attempts < self::LIMIT;
+            $wait = $e instanceof VerificationFailed ? ($e->retryAfter ?? 0) : 0;
+            $delay = max(min(7200, 30 * 2 ** ($event->attempts - 1)) + random_int(0, 15), $wait);
+            if ($wait > 0) {
+                Cache::put($event->generation.':cooldown', true, $wait);
+            }
+            if ($retryable && ! $retry) {
+                $reason = 'exhausted:'.$reason;
+            }
             $lease->update(['status' => $retry ? 'pending' : 'failed', 'error' => $reason,
                 'available_at' => $retry ? now()->addSeconds(min(86400, $delay)) : null,
                 'processed_at' => $retry ? null : now(), 'payload' => $retry ? $event->payload : null]);

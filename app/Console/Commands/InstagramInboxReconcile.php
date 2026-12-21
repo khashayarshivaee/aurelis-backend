@@ -1,0 +1,258 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\InstagramAccount;
+use App\Services\Instagram\InboxRealtime;
+use App\Services\Instagram\InboxStore;
+use App\Services\Instagram\InboxSync;
+use App\Services\Instagram\InstagramWebhooks;
+use App\Services\Instagram\MessagingClient;
+use App\Services\Instagram\VerificationFailed;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use RuntimeException;
+use Throwable;
+
+class InstagramInboxReconcile extends Command
+{
+    protected $signature = 'instagram:inbox-reconcile {--apply} {--recent} {--resume} {--limit=50} {--conversation= : Local conversation ID}';
+
+    protected $description = 'Compare accessible Instagram messages, optionally importing missing records';
+
+    private array $counts;
+
+    private ?int $changed;
+
+    private string $generation;
+
+    private function account(bool $lock = false): InstagramAccount
+    {
+        $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->when($lock, fn ($q) => $q->lockForUpdate())->first();
+        if (! InstagramWebhooks::connected($a) || $a->inboxGeneration() !== $this->generation) {
+            throw new RuntimeException('obsolete');
+        }
+
+        return $a;
+    }
+
+    public function handle(MessagingClient $client, InboxStore $store, InboxSync $sync): int
+    {
+        $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->first();
+        $id = $this->option('conversation');
+        $recent = $this->option('recent');
+        $apply = $this->option('apply');
+        $limit = $this->option('limit');
+        if (! InstagramWebhooks::connected($a) || ! ctype_digit((string) $limit) || $limit < 1 || $limit > 200
+            || ($id !== null && ($recent || ! ctype_digit($id) || ! $a->conversations()->whereKey($id)->exists()))) {
+            $this->error('Check Unified Login, local conversation ID and limit (1–200).');
+
+            return self::FAILURE;
+        }
+        $this->generation = $a->inboxGeneration();
+        $key = 'inbox:reconcile:'.$this->generation.':'.($recent ? 'recent' : ($id ?? 'all'));
+        if (! $apply) {
+            $key .= ':preview';
+        }
+        $lock = Cache::lock('inbox:reconcile:'.$a->inboxScope(), 600);
+        if (! $lock->get()) {
+            $this->warn('Recovery already running.');
+
+            return self::FAILURE;
+        }
+        $this->changed = null;
+        $this->counts = array_fill_keys(['examined', 'matched', 'missing_conversations', 'missing_messages', 'recovered_conversations', 'recovered_messages', 'existing_messages', 'unresolved', 'provider_failures', 'window_limited'], 0);
+        $this->line($apply ? 'Apply' : 'Dry run');
+        $done = false;
+        $failed = false;
+        $state = [];
+        try {
+            if (Cache::has($this->generation.':cooldown') || in_array($sync->status($a)['state'], ['queued', 'running'], true)) {
+                $this->warn('Cooldown or sync in progress.');
+
+                return self::FAILURE;
+            }
+            $saved = $this->option('resume') ? Cache::get($key) : null;
+            $state = $saved ? Crypt::decrypt($saved) : [
+                'after' => null, 'pages' => [], 'pending' => [], 'seen' => [], 'started' => now()->timestamp,
+                'since' => max(now()->subHours(2)->timestamp, Cache::get($key.':success', now()->subMinutes(15)->timestamp) - 300),
+            ];
+            $client = $client->bounded($recent ? max(3, min(30, config('services.instagram.recovery.requests'))) : 60);
+            $client->verify($this->account());
+            while ($this->counts['examined'] < $limit) {
+                if (! $state['pending']) {
+                    if ($state['pages'] && ($state['after'] === null || ($recent && count($state['pages']) >= 2))) {
+                        $done = true;
+                        break;
+                    }
+                    if (count($state['pages']) >= 500 || isset($state['pages'][$state['after']])) {
+                        throw new RuntimeException('invalid_page');
+                    }
+                    $a = $this->account();
+                    if ($id !== null) {
+                        $rows = [$client->conversation($a, $a->conversations()->findOrFail($id)->external_id)];
+                        $next = null;
+                    } else {
+                        [$rows, $next] = $client->conversations($a, $state['after']);
+                    }
+                    // Always revisit the head. Rotate one additional page so recent work
+                    // can be found even if the provider does not sort by updated_time.
+                    if ($recent && ! $state['pages'] && $next !== null && ($cursor = Cache::get($key.':rotation'))) {
+                        $next = Crypt::decryptString($cursor);
+                    }
+                    $state['pages'][$state['after']] = true;
+                    if ($next !== null && isset($state['pages'][$next])) {
+                        throw new RuntimeException('invalid_page');
+                    }
+                    $state['after'] = $next;
+                    foreach ($rows as $row) {
+                        $hash = hash('sha256', MessagingClient::identifier($row['id'] ?? null));
+                        if (! isset($state['seen'][$hash])) {
+                            $state['pending'][] = array_intersect_key($row, array_flip(['id', 'participants', 'updated_time']));
+                            $state['seen'][$hash] = true;
+                        }
+                    }
+                    $this->checkpoint($key, $state);
+                    if (! $state['pending']) {
+                        continue;
+                    }
+                }
+                $row = $state['pending'][0];
+                $updated = $store->time($row['updated_time'] ?? null);
+                if ($recent && $updated->timestamp < $state['started'] - 7200) {
+                    array_shift($state['pending']);
+
+                    continue;
+                }
+                $a = $this->account();
+                $peer = $store->participant($a, $row)['id'];
+                $thread = $a->conversations()->where('external_hash', hash('sha256', $row['id']))->first();
+                if ($thread && $thread->contact->participant_id !== $peer) {
+                    throw new RuntimeException('invalid_participants');
+                }
+                $this->counts['examined']++;
+                $this->counts[$thread ? 'matched' : 'missing_conversations']++;
+                // Recheck the overlap even when Graph has not advanced updated_time.
+                $snapshot = $key.':checked:'.hash('sha256', $row['id']);
+                if (! $recent || ! $thread || isset($state['messages']) || $updated->timestamp >= $state['since']
+                    || Cache::get($snapshot) !== $updated->timestamp) {
+                    $this->messages($client, $store, $row, $state, $key, $recent);
+                    if ($recent && $apply) {
+                        Cache::put($snapshot, $updated->timestamp, 1800);
+                    }
+                }
+                array_shift($state['pending']);
+                unset($state['messages']);
+                $this->checkpoint($key, $state);
+            }
+            $done = $done || (! $state['pending'] && ($state['after'] === null || ($recent && count($state['pages']) >= 2)));
+            $this->account();
+            if ($done && ($apply || $this->option('resume'))) {
+                Cache::forget($key);
+                if ($recent && $apply) {
+                    Cache::put($key.':success', $state['started'], 86400);
+                    if ($state['after'] === null) {
+                        Cache::forget($key.':rotation');
+                    } else {
+                        Cache::put($key.':rotation', Crypt::encryptString($state['after']), 7200);
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            if (! ($e instanceof VerificationFailed && $e->reason === 'budget')) {
+                $failed = true;
+                $this->counts['unresolved']++;
+                $provider = $e instanceof VerificationFailed || in_array($e->getMessage(), ['incomplete', 'unavailable', 'invalid_page'], true);
+                $this->counts['provider_failures'] += (int) $provider;
+                $this->warn($e instanceof VerificationFailed ? $e->reason : 'Incomplete scan. Check connection and provider data.');
+                if ($apply && $e instanceof VerificationFailed && $e->retryAfter) {
+                    Cache::put($this->generation.':cooldown', true, $e->retryAfter);
+                }
+            }
+        } finally {
+            $lock->release();
+            if ($this->changed !== null) {
+                $threadId = $this->changed;
+                DB::afterCommit(fn () => app(InboxRealtime::class)->notify($a->id, $threadId, 'recovery'));
+            }
+        }
+        foreach ($this->counts as $name => $value) {
+            $this->line("$name: $value");
+        }
+        $remaining = $state['pending'] ?? [];
+        $this->line('remaining: '.($failed && ! $remaining ? 'unknown' : count($remaining).(isset($state['after']) ? ' plus further pages' : '')));
+        $this->line('scan: '.(! $done || $failed ? 'incomplete' : ($recent ? 'recent window only' : 'complete within accessible window')));
+
+        return $failed ? self::FAILURE : self::SUCCESS;
+    }
+
+    private function checkpoint(string $key, array $state): void
+    {
+        if ($this->option('apply') || $this->option('resume')) {
+            Cache::put($key, Crypt::encrypt($state), $this->option('recent') ? 7200 : 86400);
+        }
+    }
+
+    private function messages(MessagingClient $client, InboxStore $store, array $row, array &$state, string $key, bool $recent): void
+    {
+        $progress = $state['messages'] ?? ['after' => null, 'ids' => [], 'pages' => []];
+        do {
+            $a = $this->account();
+            $cursor = $progress['after'];
+            if (isset($progress['pages'][$cursor])) {
+                throw new RuntimeException('invalid_page');
+            }
+            [$items,$next] = $client->messagePage($a, $row['id'], $cursor, 20 - count($progress['ids']));
+            $progress['pages'][$cursor] = true;
+            $messages = [];
+            $peer = $store->participant($a, $row)['id'];
+            foreach ($items as $item) {
+                $store->incoming($a, $peer, $item);
+                $store->time($item['created_time'] ?? null);
+                $hash = hash('sha256', MessagingClient::identifier($item['id'] ?? null));
+                if (! isset($progress['ids'][$hash])) {
+                    $messages[$hash] = $item;
+                    $progress['ids'][$hash] = true;
+                }
+            }
+            if ($next !== null && ! $messages) {
+                throw new RuntimeException('invalid_page');
+            }
+            $this->compare($store, $row, $messages, $recent ? $state['since'] : null);
+            $progress['after'] = $next;
+            if ($next === null) {
+                break;
+            }
+            if (count($progress['ids']) === 20) {
+                $this->counts['window_limited']++;
+                break;
+            }
+            $state['messages'] = $progress;
+            $this->checkpoint($key, $state);
+        } while (true);
+    }
+
+    private function compare(InboxStore $store, array $row, array $messages, ?int $liveSince): void
+    {
+        $apply = $this->option('apply');
+        [$existing,$inserted,$created,$id] = DB::transaction(function () use ($store, $row, $messages, $liveSince, $apply) {
+            $a = $this->account($apply);
+            $query = $a->conversations()->where('external_hash', hash('sha256', $row['id']));
+            $thread = $query->first();
+            $existing = $thread?->messages()->whereIn('external_hash', array_keys($messages))->count() ?? 0;
+            if (! $apply || ($thread && $existing === count($messages))) {
+                return [$existing, 0, false, null];
+            }
+            $inserted = $store->save($a, $row, [], array_reverse(array_values($messages)), recovery: true, liveSince: $liveSince);
+
+            return [$existing, $inserted, ! $thread, $query->value('id')];
+        }, 3);
+        $this->counts['existing_messages'] += $existing;
+        $this->counts['missing_messages'] += count($messages) - $existing;
+        $this->counts['recovered_messages'] += $inserted;
+        $this->counts['recovered_conversations'] += (int) $created;
+        $this->changed ??= $id;
+    }
+}

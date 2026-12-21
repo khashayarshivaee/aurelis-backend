@@ -310,13 +310,16 @@ class InstagramWebhookTest extends TestCase
     {
         Http::fake(fn () => Http::response(['data' => []]));
         $this->deliver([$this->notification()])->assertOk();
-        for ($i = 0; $i < 6; $i++) {
+        for ($i = 0; $i < 10; $i++) {
             $this->work();
-            $this->travel(10)->minutes();
+            if ($i === 5) {
+                $this->assertNotNull(DB::table(self::TABLE)->value('payload'));
+            }
+            $this->travel(125)->minutes();
             app(InstagramWebhooks::class)->recover();
         }
-        Http::assertSentCount(5);
-        $this->assertDatabaseHas(self::TABLE, ['attempts' => 5, 'status' => 'failed', 'payload' => null, 'error' => 'unavailable']);
+        Http::assertSentCount(20);
+        $this->assertDatabaseHas(self::TABLE, ['attempts' => 10, 'status' => 'failed', 'payload' => null, 'error' => 'exhausted:no_match']);
         $this->assertDatabaseCount('instagram_contacts', 0);
     }
 
@@ -339,7 +342,7 @@ class InstagramWebhookTest extends TestCase
         Http::fake(fn () => Http::response(['data' => [self::THREAD]]));
         $this->deliver([['sender' => ['id' => '33']] + $this->notification()]);
         $this->work();
-        $this->assertDatabaseHas(self::TABLE, ['status' => 'failed', 'error' => 'account_mismatch']);
+        $this->assertDatabaseHas(self::TABLE, ['status' => 'pending', 'error' => 'no_match']);
         $this->assertDatabaseCount('instagram_contacts', 0);
     }
 
@@ -367,5 +370,52 @@ class InstagramWebhookTest extends TestCase
         $this->assertDatabaseCount('instagram_messages', 1);
         $this->assertDatabaseCount('instagram_conversations', 1);
         $this->assertDatabaseHas(self::TABLE, ['status' => 'processed']);
+    }
+
+    public function test_ignored_filter_and_later_verified_match(): void
+    {
+        $unrelated = ['data' => array_map(fn ($peer) => ['id' => 'other'.$peer, 'participants' => ['data' => [['id' => '11'], ['id' => $peer]]]], ['33', '44']),
+            'paging' => ['next' => 'https://graph.facebook.com/next', 'cursors' => ['after' => 'page2']]];
+        Http::fakeSequence()->push($unrelated)->push($unrelated)->push(['data' => [self::THREAD]]);
+        $this->deliver([$this->notification()]);
+        $this->work();
+        Http::assertSent(fn ($r) => ($r['after'] ?? null) === 'page2' && ! isset($r['user_id']));
+        $this->assertSame('22', $this->account->conversations()->sole()->contact->participant_id);
+        $this->assertDatabaseHas(self::TABLE, ['status' => 'processed', 'payload' => null]);
+    }
+
+    public function test_valid_match_with_next_and_ambiguous_results(): void
+    {
+        $page = ['data' => [self::THREAD], 'paging' => ['next' => 'https://graph.facebook.com/next', 'cursors' => ['after' => 'page2']]];
+        Http::fakeSequence()->push($page)->push(['data' => [self::THREAD, ['id' => 'another'] + self::THREAD]])->push($page)->push(['data' => [self::THREAD]]);
+        $this->deliver([$this->notification()]);
+        $this->work();
+        $this->assertDatabaseHas(self::TABLE, ['error' => 'ambiguous', 'status' => 'pending']);
+        $this->assertDatabaseCount('instagram_messages', 0);
+        $this->travel(2)->minutes();
+        app(InstagramWebhooks::class)->recover();
+        $this->work();
+        $this->assertDatabaseCount('instagram_messages', 1);
+    }
+
+    public function test_subscription_without_app_identity_is_read_only(): void
+    {
+        Http::fake(fn () => Http::response(['data' => [['subscribed_fields' => ['messages']]]]));
+        $this->artisan('instagram:webhook-status --remote --app-id=77')->expectsOutput('Fields observed, application identity unverified')->assertSuccessful();
+        $this->artisan('instagram:webhook-subscribe --apply --app-id=77')->assertFailed();
+        Http::assertNotSent(fn ($r) => $r->method() === 'POST');
+    }
+
+    public function test_native_echo_and_late_messages_classify_by_provider_time(): void
+    {
+        $this->seedThread();
+        $this->actingAs(User::factory()->create(['role' => 'administrator']));
+        $url = '/api/v1/instagram/inbox/conversations';
+        $this->deliver([$this->notification('first', ago: 60), $this->notification('echo', ['is_echo' => true, 'text' => 'ok'], true, 30), $this->notification('old', ago: 50)]);
+        $this->work();
+        $this->getJson($url)->assertJsonPath('counts.new_requests', 0)->assertJsonPath('counts.unanswered', 0);
+        $this->deliver([$this->notification('fresh'), $this->notification('late', out: true, ago: 40), $this->notification('unknown', ['is_unsupported' => true], ago: 1)]);
+        $this->work();
+        $this->getJson($url)->assertJsonPath('counts.new_requests', 0)->assertJsonPath('counts.unanswered', 1);
     }
 }

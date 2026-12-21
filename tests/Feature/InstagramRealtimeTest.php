@@ -190,4 +190,28 @@ class InstagramRealtimeTest extends TestCase
         $this->assertDatabaseHas('instagram_messages', ['external_id' => 'offline']);
         $this->assertDatabaseCount('instagram_messages', 2);
     }
+
+    public function test_accept_is_idempotent_and_only_invalidates_after_commit(): void
+    {
+        $this->admin();
+        DB::transaction(function () {
+            for ($i = 0; $i < 2; $i++) {
+                $this->postJson(str_replace('messages', 'accept', $this->path))->assertOk();
+            }
+            Queue::assertNothingPushed();
+        });
+        $this->assertSame(['summary'], Queue::pushed(BroadcastInstagramInbox::class)->pluck('data.type')->all());
+        Http::assertNothingSent();
+    }
+
+    public function test_recovery_coalesces_multiple_threads_into_one_summary(): void
+    {
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$this->row, ['id' => 'second', 'updated_time' => now()->timestamp, 'participants' => ['data' => [['id' => '11'], ['id' => '33']]]]]])
+            ->push(['data' => [['id' => 'missing', 'created_time' => now()->subDay()->timestamp, 'from' => ['id' => '22'], 'to' => ['data' => [['id' => '11']]], 'message' => 'private']]])->push(['data' => []]);
+        $this->artisan('instagram:inbox-reconcile --apply')->assertSuccessful();
+        $job = Queue::pushed(BroadcastInstagramInbox::class)->sole();
+        $this->assertSame('recovery', $job->data['type']);
+        $this->assertArrayNotHasKey('message_id', $job->data);
+        $this->assertArrayNotHasKey('direction', $job->data);
+    }
 }

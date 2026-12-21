@@ -108,6 +108,7 @@ Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
         Route::get('conversations/{conversation}/media', 'media');
         Route::get('conversations/{conversation}/avatar', 'asset');
         Route::get('conversations/{conversation}/attachments/{attachment}', 'asset')->where('attachment', '[1-9][0-9]{0,17}');
+        Route::post('conversations/{conversation}/accept', 'accept');
         Route::post('conversations/{conversation}/read', 'read');
         Route::get('sync-status', 'status');
         Route::post('sync', 'sync')->middleware('throttle:5,1,inbox-sync');

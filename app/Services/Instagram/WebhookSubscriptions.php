@@ -24,21 +24,25 @@ final class WebhookSubscriptions
             ->connectTimeout(3)->timeout(12);
     }
 
-    public function fields(InstagramAccount $a, string $appId): array
+    public function inspection(InstagramAccount $a, string $appId): array
     {
         if (! preg_match('/^[1-9]\d{0,31}$/D', $appId)) {
             throw new RuntimeException('Specify the app ID.');
         }
         $response = $this->client($a)->get('subscribed_apps', ['fields' => 'id,subscribed_fields']);
         $data = $response->json('data');
+        if ($data === null && is_array($response->json('subscribed_fields'))) {
+            $data = [$response->json()];
+        }
         if (! $response->ok() || ! is_array($data) || ! array_is_list($data) || $response->json('error') || $response->json('paging.next') || $response->json('paging.has_next_page') || $response->json('partial')) {
             throw new RuntimeException('Incomplete subscription list.');
         }
+        $observed = [];
         foreach ($data as $row) {
-            if (! is_string($row['id'] ?? null)) {
+            if (! is_array($row) || (isset($row['id']) && ! is_string($row['id']))) {
                 throw new RuntimeException('Invalid subscription.');
             }
-            if ($row['id'] !== $appId) {
+            if (isset($row['id']) && $row['id'] !== $appId) {
                 continue;
             }
             $fields = $row['subscribed_fields'] ?? null;
@@ -51,19 +55,25 @@ final class WebhookSubscriptions
                 }
             }
 
-            return $fields;
+            if (! isset($row['id'])) {
+                $observed = array_unique([...$observed, ...$fields]);
+
+                continue;
+            }
+
+            return ['status' => 'confirmed', 'fields' => $fields];
         }
 
-        if ($data) {
-            throw new RuntimeException('Cannot confirm application identity.');
-        }
-
-        return [];
+        return ['status' => $observed ? 'unverified' : 'missing', 'fields' => $observed, 'empty' => ! $data];
     }
 
     public function subscribe(InstagramAccount $a, string $appId): void
     {
-        $before = $this->fields($a, $appId);
+        $result = $this->inspection($a, $appId);
+        $before = $result['fields'];
+        if ($result['status'] !== 'confirmed' && ! $result['empty']) {
+            throw new RuntimeException('Cannot confirm application identity.');
+        }
         if (! array_diff(self::FIELDS, $before)) {
             return;
         }

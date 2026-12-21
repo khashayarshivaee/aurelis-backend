@@ -141,7 +141,9 @@ class InstagramReplyTest extends TestCase
         for ($i = 0; $i < 2; $i++) {
             $this->postJson($this->path, $this->input)->assertJsonPath('data.status', 'failed')->assertDontSee('private');
         }
+        $this->getJson('/api/v1/instagram/inbox/conversations')->assertJsonPath('counts.new_requests', 1)->assertJsonPath('counts.unanswered', 1);
         $this->postJson($this->path, ['retry_attempt' => 1] + $this->input)->assertJsonPath('data.status', 'sent');
+        $this->getJson('/api/v1/instagram/inbox/conversations')->assertJsonPath('counts.new_requests', 0)->assertJsonPath('counts.unanswered', 0);
         Http::assertSentCount(2);
     }
 

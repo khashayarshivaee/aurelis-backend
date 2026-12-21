@@ -19,3 +19,10 @@ Schedule::call(fn () => app(ReplyMedia::class)->cleanup())->name('instagram:repl
 Schedule::call(fn () => InboxReplies::recover())->name('instagram:reply-recovery')->everyMinute()->withoutOverlapping(5);
 Schedule::call(fn () => app(InstagramWebhooks::class)->recover())->name('instagram:webhooks-recover')->everyMinute()->withoutOverlapping(5);
 Schedule::call(fn () => app(InstagramWebhooks::class)->cleanup())->name('instagram:webhooks-cleanup')->daily()->withoutOverlapping(30);
+
+$recovery = config('services.instagram.recovery');
+if ($recovery['enabled']) {
+    $interval = in_array($recovery['interval'], [5, 10, 15, 20, 30], true) ? $recovery['interval'] : 15;
+    Schedule::command('instagram:inbox-reconcile --apply --recent --resume --limit='.max(1, min(50, $recovery['batch'])))
+        ->cron("*/$interval * * * *")->withoutOverlapping(10)->runInBackground();
+}

@@ -27,6 +27,12 @@ return [
             'verify_token' => env('INSTAGRAM_WEBHOOK_VERIFY_TOKEN'),
             'queue' => env('INSTAGRAM_WEBHOOK_QUEUE', 'instagram-webhooks'),
         ],
+        'recovery' => [
+            'enabled' => (bool) env('INSTAGRAM_INBOX_RECOVERY_ENABLED', false),
+            'requests' => (int) env('INSTAGRAM_INBOX_RECOVERY_REQUESTS', 12),
+            'batch' => (int) env('INSTAGRAM_INBOX_RECOVERY_BATCH', 25),
+            'interval' => (int) env('INSTAGRAM_INBOX_RECOVERY_INTERVAL', 15),
+        ],
         'inbox_timeout' => (int) env('INSTAGRAM_INBOX_TIMEOUT', 60),
         'inbox_ipv4' => (bool) env('INSTAGRAM_INBOX_IPV4', true),
         'proxy_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS', 24),

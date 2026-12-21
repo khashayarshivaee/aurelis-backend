@@ -10,6 +10,16 @@ use Throwable;
 
 final class MessagingClient
 {
+    private ?int $remaining = null;
+
+    public function bounded(int $requests): self
+    {
+        $client = clone $this;
+        $client->remaining = $requests;
+
+        return $client;
+    }
+
     public function verify(InstagramAccount $a): void
     {
         if (InstagramCredentials::dedicated($a)) {
@@ -35,14 +45,9 @@ final class MessagingClient
 
     public function participantConversation(InstagramAccount $a, string $peer): array
     {
-        $result = $this->get($a, self::identifier($a->instagram_user_id).'/conversations', [
+        return $this->page($a, self::identifier($a->instagram_user_id).'/conversations', [
             'platform' => 'instagram', 'user_id' => self::identifier($peer), 'fields' => 'id,participants', 'limit' => 2,
-        ], 10);
-        if (count($result['data'] ?? []) !== 1 || isset($result['paging']['next']) || ! is_array($result['data'][0] ?? null)) {
-            throw new VerificationFailed('unavailable', 'Conversation not yet resolved.');
-        }
-
-        return $result['data'][0];
+        ], null);
     }
 
     public function conversation(InstagramAccount $a, string $id): array
@@ -55,13 +60,19 @@ final class MessagingClient
         return $row;
     }
 
-    public function messages(InstagramAccount $a, string $id, callable $currentAccount): array
+    public function messagePage(InstagramAccount $a, string $id, ?string $after, int $limit): array
     {
         // Instagram only supplies message details for the most recent 20 IDs.
         $fields = 'id,created_time,from,to,message,attachments';
         if (InstagramCredentials::dedicated($a)) {
             $fields .= ',shares{name,link},story,is_unsupported';
         }
+
+        return $this->page($a, self::identifier($id).'/messages', ['fields' => $fields, 'limit' => $limit], $after);
+    }
+
+    public function messages(InstagramAccount $a, string $id, callable $currentAccount): array
+    {
         $rows = [];
         $seen = [];
         $after = null;
@@ -70,7 +81,7 @@ final class MessagingClient
                 $a = $currentAccount();
             }
             $previousCount = count($rows);
-            [$items,$after] = $this->page($a, self::identifier($id).'/messages', ['fields' => $fields, 'limit' => 20 - count($rows)], $after);
+            [$items,$after] = $this->messagePage($a, $id, $after, 20 - count($rows));
             foreach ($items as $item) {
                 $key = self::identifier($item['id'] ?? null);
                 $rows[$key] ??= $item;
@@ -123,6 +134,9 @@ final class MessagingClient
     private function page(InstagramAccount $a, string $path, array $params, ?string $after): array
     {
         if ($after !== null) {
+            if (! preg_match('~\A[A-Za-z0-9_+./=-]{1,2048}\z~D', $after) || str_contains($after, $this->token($a))) {
+                throw new RuntimeException('invalid_page');
+            }
             $params['after'] = $after;
         }
         $result = $this->get($a, $path, $params);
@@ -187,7 +201,14 @@ final class MessagingClient
             || ! preg_match('/^[1-9]\d{0,31}$/D', InstagramCredentials::dedicated($a) ? $a->instagram_user_id : ($a->facebook_page_id ?? ''))) {
             throw new RuntimeException('disconnected');
         }
-        for ($attempt = 0; $attempt < 2; $attempt++) {
+        if ($this->remaining !== null) {
+            if ($this->remaining-- <= 0) {
+                throw new VerificationFailed('budget', 'Request budget reached.');
+            }
+            usleep(100000);
+            $timeout = 5;
+        }
+        for ($attempt = 0; $attempt < ($this->remaining === null ? 2 : 1); $attempt++) {
             if ($attempt) {
                 usleep(250000);
                 $fresh = $a->fresh();

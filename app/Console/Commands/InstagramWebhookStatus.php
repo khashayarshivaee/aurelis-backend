@@ -28,7 +28,9 @@ class InstagramWebhookStatus extends Command
         if (! $a) {
             return self::FAILURE;
         }
-        $this->line('Account: '.$a->instagram_user_id);
+        $obsolete = DB::table('instagram_webhook_events')->where('instagram_account_id', $a->id)
+            ->where('generation', '!=', $a->inboxGeneration())->where('error', 'account_mismatch')->count();
+        $this->line('Obsolete connection failures: '.$obsolete);
         $events = DB::table('instagram_webhook_events')->where('instagram_account_id', $a->id)->where('generation', $a->inboxGeneration());
         $counts = (clone $events)->selectRaw('status,count(*) as total')->groupBy('status')->pluck('total', 'status');
         foreach (['pending', 'queued', 'processing', 'processed', 'failed', 'ignored'] as $status) {
@@ -36,12 +38,14 @@ class InstagramWebhookStatus extends Command
         }
         $this->line('Last received UTC: '.($events->max('received_at') ?? 'never'));
         $this->line('Last processed UTC: '.((clone $events)->where('status', 'processed')->max('processed_at') ?? 'never'));
-        foreach ((clone $events)->where('status', 'failed')->selectRaw('error,count(*) as total')->groupBy('error')->get() as $row) {
-            $this->line($row->error.': '.$row->total);
+        foreach ((clone $events)->whereNotNull('error')->selectRaw('error,count(*) as total,max(received_at) as last_received')->groupBy('error')->get() as $row) {
+            $this->line($row->error.': '.$row->total.' last received UTC: '.$row->last_received);
         }
         if ($this->option('remote')) {
             try {
-                $fields = $subscriptions->fields($a, (string) $this->option('app-id'));
+                $inspection = $subscriptions->inspection($a, (string) $this->option('app-id'));
+                $fields = $inspection['fields'];
+                $this->line($inspection['status'] === 'confirmed' ? 'Application identity confirmed' : ($fields ? 'Fields observed, application identity unverified' : 'Subscription missing'));
                 $this->line('Subscription: '.($fields ? implode(', ', $fields) : 'none'));
             } catch (Throwable) {
                 $this->error('Could not verify subscriptions. Check --app-id, account access and API version.');
