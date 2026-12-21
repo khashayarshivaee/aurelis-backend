@@ -160,6 +160,55 @@ class InstagramRecoveryTest extends TestCase
         $this->assertDatabaseCount('instagram_contacts', 0);
     }
 
+    public function test_invalid_conversations_do_not_block_valid_rows_in_preview_or_apply(): void
+    {
+        $rows = [
+            ['id' => '../invalid'] + $this->thread(),
+            ['updated_time' => 'invalid'] + $this->thread('44'),
+            ['participants' => ['data' => [['id' => '99'], ['id' => '22']]]] + $this->thread(),
+            $this->thread('33'),
+        ];
+        $sequence = Http::fakeSequence();
+        foreach (['', ' --apply'] as $mode) {
+            $sequence->push(['id' => '11'])->push(['data' => $rows])->push(['data' => [$this->message('valid', '33')]]);
+            $this->artisan(self::COMMAND.$mode)->expectsOutput('missing_messages: 1')
+                ->expectsOutput('unresolved: 3')->expectsOutput('provider_failures: 0')->expectsOutput('remaining: 0')->assertFailed();
+            $this->assertDatabaseCount('instagram_messages', $mode ? 1 : 0);
+        }
+        $this->assertSame('33', $this->account->conversations()->sole()->contact->participant_id);
+    }
+
+    public function test_resume_skips_conflicting_mapping_and_retries_the_next_thread_after_an_outage(): void
+    {
+        app(InboxStore::class)->save($this->account, $this->thread(), [], []);
+        $conflict = ['id' => 'thread22'] + $this->thread('44');
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$conflict, $this->thread('33')]])
+            ->push(['id' => '11'])->push([], 503)
+            ->push(['id' => '11'])->push(['data' => [$this->message('valid', '33')]]);
+        $command = self::COMMAND.' --apply --resume';
+        $this->artisan($command.' --limit=1')->expectsOutput('unresolved: 1')->expectsOutput('remaining: 1')->assertFailed();
+        $this->artisan($command)->expectsOutput('provider_failures: 1')->expectsOutput('remaining: 1')->assertFailed();
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')->assertSuccessful();
+        Http::assertNotSent(fn ($r) => str_contains($r->url(), '/thread22/messages'));
+        $this->assertDatabaseMissing('instagram_contacts', ['participant_id' => '44']);
+        $this->assertDatabaseCount('instagram_messages', 1);
+    }
+
+    public function test_invalid_resumed_message_page_clears_only_its_own_cursor(): void
+    {
+        config(['services.instagram.recovery.requests' => 3]);
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$this->thread(), $this->thread('33')]])
+            ->push(['data' => [$this->message()], 'paging' => ['next' => 'https://graph.facebook.com/ignored', 'cursors' => ['after' => 'page2']]])
+            ->push(['id' => '11'])->push(['data' => [$this->message('wrong', '44')]])
+            ->push(['data' => [$this->message('valid', '33')]]);
+        $command = self::COMMAND.' --apply --recent --resume';
+        $this->artisan($command)->expectsOutput('scan: incomplete')->assertSuccessful();
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')->expectsOutput('unresolved: 1')->assertFailed();
+        Http::assertSent(fn ($r) => str_contains($r->url(), '/thread33/messages?') && ! isset($r['after']));
+        $this->assertDatabaseMissing('instagram_messages', ['external_id' => 'wrong']);
+        $this->assertDatabaseCount('instagram_messages', 2);
+    }
+
     public function test_recent_pass_rotates_past_old_pages_without_importing_history(): void
     {
         $old = ['updated_time' => now()->subDay()->timestamp] + $this->thread('33');

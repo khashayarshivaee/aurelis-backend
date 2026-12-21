@@ -9,6 +9,7 @@ use App\Services\Instagram\InboxSync;
 use App\Services\Instagram\InstagramWebhooks;
 use App\Services\Instagram\MessagingClient;
 use App\Services\Instagram\VerificationFailed;
+use Carbon\Exceptions\InvalidFormatException;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
@@ -108,7 +109,12 @@ class InstagramInboxReconcile extends Command
                     }
                     $state['after'] = $next;
                     foreach ($rows as $row) {
-                        $hash = hash('sha256', MessagingClient::identifier($row['id'] ?? null));
+                        if (! is_string($row['id'] ?? null)) {
+                            $state['pending'][] = [];
+
+                            continue;
+                        }
+                        $hash = hash('sha256', $row['id']);
                         if (! isset($state['seen'][$hash])) {
                             $state['pending'][] = array_intersect_key($row, array_flip(['id', 'participants', 'updated_time']));
                             $state['seen'][$hash] = true;
@@ -120,29 +126,39 @@ class InstagramInboxReconcile extends Command
                     }
                 }
                 $row = $state['pending'][0];
-                $updated = $store->time($row['updated_time'] ?? null);
-                if ($recent && $updated->timestamp < $state['started'] - 7200) {
-                    array_shift($state['pending']);
+                try {
+                    MessagingClient::identifier($row['id'] ?? null);
+                    $updated = $store->time($row['updated_time'] ?? null);
+                    if ($recent && $updated->timestamp < $state['started'] - 7200) {
+                        array_shift($state['pending']);
 
-                    continue;
-                }
-                $a = $this->account();
-                $peer = $store->participant($a, $row)['id'];
-                $thread = $a->conversations()->where('external_hash', hash('sha256', $row['id']))->first();
-                if ($thread && $thread->contact->participant_id !== $peer) {
-                    throw new RuntimeException('invalid_participants');
+                        continue;
+                    }
+                    $a = $this->account();
+                    $peer = $store->participant($a, $row)['id'];
+                    $thread = $a->conversations()->where('external_hash', hash('sha256', $row['id']))->first();
+                    if ($thread && $thread->contact->participant_id !== $peer) {
+                        throw new RuntimeException('invalid_participants');
+                    }
+                    $this->counts[$thread ? 'matched' : 'missing_conversations']++;
+                    // Recheck the overlap even when Graph has not advanced updated_time.
+                    $snapshot = $key.':checked:'.hash('sha256', $row['id']);
+                    if (! $recent || ! $thread || isset($state['messages']) || $updated->timestamp >= $state['since']
+                        || Cache::get($snapshot) !== $updated->timestamp) {
+                        $this->messages($client, $store, $row, $state, $key, $recent);
+                        if ($recent && $apply) {
+                            Cache::put($snapshot, $updated->timestamp, 1800);
+                        }
+                    }
+                } catch (RuntimeException|InvalidFormatException $e) {
+                    // Only invalid record data is terminal. Preserve the cursor on provider or connection failures.
+                    if (! $e instanceof InvalidFormatException && ! in_array($e->getMessage(), ['invalid_identifier', 'invalid_participants', 'invalid_timestamp'], true)) {
+                        throw $e;
+                    }
+                    $this->account();
+                    $this->counts['unresolved']++;
                 }
                 $this->counts['examined']++;
-                $this->counts[$thread ? 'matched' : 'missing_conversations']++;
-                // Recheck the overlap even when Graph has not advanced updated_time.
-                $snapshot = $key.':checked:'.hash('sha256', $row['id']);
-                if (! $recent || ! $thread || isset($state['messages']) || $updated->timestamp >= $state['since']
-                    || Cache::get($snapshot) !== $updated->timestamp) {
-                    $this->messages($client, $store, $row, $state, $key, $recent);
-                    if ($recent && $apply) {
-                        Cache::put($snapshot, $updated->timestamp, 1800);
-                    }
-                }
                 array_shift($state['pending']);
                 unset($state['messages']);
                 $this->checkpoint($key, $state);
@@ -185,7 +201,7 @@ class InstagramInboxReconcile extends Command
         $this->line('remaining: '.($failed && ! $remaining ? 'unknown' : count($remaining).(isset($state['after']) ? ' plus further pages' : '')));
         $this->line('scan: '.(! $done || $failed ? 'incomplete' : ($recent ? 'recent window only' : 'complete within accessible window')));
 
-        return $failed ? self::FAILURE : self::SUCCESS;
+        return $this->counts['unresolved'] > 0 ? self::FAILURE : self::SUCCESS;
     }
 
     private function checkpoint(string $key, array $state): void
@@ -209,6 +225,9 @@ class InstagramInboxReconcile extends Command
             $messages = [];
             $peer = $store->participant($a, $row)['id'];
             foreach ($items as $item) {
+                if (! is_array($item) || ! is_array($item['to']['data'] ?? null)) {
+                    throw new RuntimeException('invalid_participants');
+                }
                 $store->incoming($a, $peer, $item);
                 $store->time($item['created_time'] ?? null);
                 $hash = hash('sha256', MessagingClient::identifier($item['id'] ?? null));
