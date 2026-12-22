@@ -8,16 +8,38 @@ Workers attempt a message at most ten times. Retry delays start at 30 seconds, d
 
 ## Operator workflow
 
-Run these commands only on an authorized system with the intended Unified Login connection. The comparison makes provider reads. The default preview writes no application records or jobs. Adding --resume retains an encrypted temporary preview checkpoint separate from apply progress. Use the same options on each invocation until the scan finishes.
+Run these commands only on an authorized system with the intended Unified Login connection. The comparison makes provider reads. The default preview writes no application records or jobs. Adding --resume retains an encrypted temporary preview checkpoint separate from apply progress. Use the same options when resuming. Check the scan status and stop reason before each retry.
 
     php artisan instagram:webhook-status
     php artisan instagram:inbox-reconcile --resume --limit=50
 
-Review each batch. With approval, run the following repeatedly until complete, allowing any reported cooldown to expire.
+Review each preview batch. After approval, apply uses a separate checkpoint. Follow the same stop rules below.
 
     php artisan instagram:inbox-reconcile --apply --resume --limit=50
 
 For a single known conversation, use --conversation with its local integer ID. Omit --resume to start a fresh pass. A complete pass covers only accessible data. The command reads up to 60 requests per historical batch and uses the existing 20-message window per thread. Counters describe this invocation. A resumed thread can appear in multiple batches. Recheck with a fresh preview. Local-only threads remain intact. Historical inserts are excluded from unread calculations and do not create read receipts. New Requests reflects only recorded history and local acceptance.
+
+## Reading a resumable scan
+
+Start with the preview command above, including --resume, to continue a previously saved checkpoint. Existing encrypted checkpoints default to zero prior deferrals. Keep the same connection and cache. Do not print checkpoint contents or provider responses.
+
+- **Incomplete** means the pass stopped before reaching the end. A batch limit or request_budget stop is a normal boundary. Resume later with the same command. A cooldown, rate_limited or provider_circuit_open stop requires waiting for provider access to recover. Avoid tight retry loops.
+- **Partial with unresolved conversations** means discovery reached its bound but work could not be verified. If deferred is positive, resume later. If deferred is zero, review invalid or exhausted records before starting another pass. A terminal checkpoint is cleared, so invoking --resume again starts a new scan. Never automate retries based solely on exit status.
+- **Complete within accessible window** and **recent window only** cover the indicated scope. Neither proves that all historical messages are available.
+
+The command returns nonzero on a global failure or outstanding unresolved work. A clean batch boundary may exit zero with an incomplete scan. Counters for examined, matched, missing, recovered, unresolved and provider_failures describe this invocation. Examined includes attempts interrupted while reading messages. Unresolved counts individual conversation failures in this invocation. Do not sum repeated attempts as unique threads.
+
+Deferred counts queued retries, including retries pending from an earlier batch. Exhausted counts conversations that reached three failed attempts in the scan. Outstanding combines deferred, exhausted and invalid records across resumed batches. Remaining includes pending and deferred rows, with additional pages indicated separately. Terminal invalid and exhausted records are excluded from remaining.
+
+## Failure handling
+
+- invalid_data covers invalid identifiers, timestamps and mismatched participants. The record is skipped and counted. Previously committed valid pages remain intact.
+- invalid_message_page and message_cursor_stalled defer only the affected thread and restart its message pagination on retry. Repeated cursors and pages with no new IDs cannot spin. Existing provider message IDs prevent duplicate imports.
+- conversation_rejected and incomplete_response on message retrieval defer that thread with its own progress. Rejection does not establish deletion or loss of permission. Other conversations proceed first. Retry passes begin on a later invocation, at most twice after the initial failure. Three consecutive ambiguous thread failures pause the batch.
+- provider_unavailable during message retrieval defers the thread and immediately stops further requests. Retry-After cooldowns apply to previews and imports. Failures during verification or discovery, including invalid_conversation_page, interrupt the scan without skipping work.
+- authentication_failed, permission_denied, connection_unavailable, account_mismatch and generation_changed require connection review. Never reuse checkpoints across credentials. Investigate unexpected_failure before resuming.
+
+Only aggregate categories should be shared for troubleshooting. No additional polling or automatic historical import is required.
 
 ## Scheduler
 

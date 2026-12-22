@@ -10,6 +10,8 @@ use Throwable;
 
 final class MessagingClient
 {
+    public const REPEATED_CURSOR = 1;
+
     private ?int $remaining = null;
 
     public function bounded(int $requests): self
@@ -156,8 +158,12 @@ final class MessagingClient
         $cursor = $paging['cursors']['after'] ?? null;
         // Ignore every provider URL parameter, including embedded credentials.
         if (! is_string($next) || ! str_starts_with($next, 'https://graph.facebook.com/') || ! is_string($cursor)
-            || ! preg_match('~\A[A-Za-z0-9_+./=-]{1,2048}\z~D', $cursor) || str_contains($cursor, $this->token($a)) || $cursor === $after) {
+            || ! preg_match('~\A[A-Za-z0-9_+./=-]{1,2048}\z~D', $cursor) || str_contains($cursor, $this->token($a))) {
             throw new RuntimeException('invalid_page');
+        }
+
+        if ($cursor === $after) {
+            throw new RuntimeException('invalid_page', $this->remaining !== null && str_ends_with($path, '/messages') ? self::REPEATED_CURSOR : 0);
         }
 
         return [$data, $cursor];

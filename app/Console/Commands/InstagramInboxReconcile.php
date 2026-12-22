@@ -23,6 +23,8 @@ class InstagramInboxReconcile extends Command
 
     protected $description = 'Compare accessible Instagram messages, optionally importing missing records';
 
+    private const MAX_ATTEMPTS = 3;
+
     private array $counts;
 
     private ?int $changed;
@@ -46,7 +48,12 @@ class InstagramInboxReconcile extends Command
         $recent = $this->option('recent');
         $apply = $this->option('apply');
         $limit = $this->option('limit');
-        if (! InstagramWebhooks::connected($a) || ! ctype_digit((string) $limit) || $limit < 1 || $limit > 200
+        if (! InstagramWebhooks::connected($a)) {
+            $this->error('stop: connection_unavailable');
+
+            return self::FAILURE;
+        }
+        if (! ctype_digit((string) $limit) || $limit < 1 || $limit > 200
             || ($id !== null && ($recent || ! ctype_digit($id) || ! $a->conversations()->whereKey($id)->exists()))) {
             $this->error('Check Unified Login, local conversation ID and limit (1–200).');
 
@@ -70,8 +77,9 @@ class InstagramInboxReconcile extends Command
         $failed = false;
         $state = [];
         try {
-            if (Cache::has($this->generation.':cooldown') || in_array($sync->status($a)['state'], ['queued', 'running'], true)) {
-                $this->warn('Cooldown or sync in progress.');
+            $cooldown = Cache::has($this->generation.':cooldown');
+            if ($cooldown || in_array($sync->status($a)['state'], ['queued', 'running'], true)) {
+                $this->warn($cooldown ? 'stop: cooldown' : 'stop: sync_busy');
 
                 return self::FAILURE;
             }
@@ -80,6 +88,8 @@ class InstagramInboxReconcile extends Command
                 'after' => null, 'pages' => [], 'pending' => [], 'seen' => [], 'started' => now()->timestamp,
                 'since' => max(now()->subHours(2)->timestamp, Cache::get($key.':success', now()->subMinutes(15)->timestamp) - 300),
             ];
+            $state += ['deferred' => [], 'invalid' => 0, 'exhausted' => 0];
+            $consecutive = 0;
             $client = $client->bounded($recent ? max(3, min(30, config('services.instagram.recovery.requests'))) : 60);
             $client->verify($this->account());
             while ($this->counts['examined'] < $limit) {
@@ -126,10 +136,13 @@ class InstagramInboxReconcile extends Command
                     }
                 }
                 $row = $state['pending'][0];
+                $stop = false;
+                $this->counts['examined']++;
                 try {
                     MessagingClient::identifier($row['id'] ?? null);
                     $updated = $store->time($row['updated_time'] ?? null);
-                    if ($recent && $updated->timestamp < $state['started'] - 7200) {
+                    if ($recent && ! isset($row['attempts']) && $updated->timestamp < $state['started'] - 7200) {
+                        $this->counts['examined']--;
                         array_shift($state['pending']);
 
                         continue;
@@ -143,32 +156,54 @@ class InstagramInboxReconcile extends Command
                     $this->counts[$thread ? 'matched' : 'missing_conversations']++;
                     // Recheck the overlap even when Graph has not advanced updated_time.
                     $snapshot = $key.':checked:'.hash('sha256', $row['id']);
-                    if (! $recent || ! $thread || isset($state['messages']) || $updated->timestamp >= $state['since']
+                    if (isset($row['attempts']) || ! $recent || ! $thread || isset($state['messages']) || $updated->timestamp >= $state['since']
                         || Cache::get($snapshot) !== $updated->timestamp) {
                         $this->messages($client, $store, $row, $state, $key, $recent);
                         if ($recent && $apply) {
                             Cache::put($snapshot, $updated->timestamp, 1800);
                         }
+                        $consecutive = 0;
                     }
                 } catch (RuntimeException|InvalidFormatException $e) {
-                    // Only invalid record data is terminal. Preserve the cursor on provider or connection failures.
-                    if (! $e instanceof InvalidFormatException && ! in_array($e->getMessage(), ['invalid_identifier', 'invalid_participants', 'invalid_timestamp'], true)) {
+                    $reason = $this->category($e, true);
+                    if (! in_array($reason, ['invalid_data', 'invalid_message_page', 'message_cursor_stalled', 'incomplete_response', 'conversation_rejected', 'provider_unavailable'], true)) {
                         throw $e;
                     }
                     $this->account();
+                    $this->record($reason);
                     $this->counts['unresolved']++;
+                    if ($reason === 'invalid_data') {
+                        $state['invalid']++;
+                    } else {
+                        $this->deferConversation($state, $row, $reason);
+                        $stop = ++$consecutive >= 3 || $reason === 'provider_unavailable';
+                        if ($e instanceof VerificationFailed && $e->retryAfter) {
+                            Cache::put($this->generation.':cooldown', true, $e->retryAfter);
+                            $stop = true;
+                        }
+                    }
                 }
-                $this->counts['examined']++;
                 array_shift($state['pending']);
                 unset($state['messages']);
                 $this->checkpoint($key, $state);
+                if ($stop) {
+                    $this->warn('stop: provider_circuit_open');
+                    break;
+                }
             }
             $done = $done || (! $state['pending'] && ($state['after'] === null || ($recent && count($state['pages']) >= 2)));
             $this->account();
-            if ($done && ($apply || $this->option('resume'))) {
+            if ($done && $state['deferred']) {
+                // A new invocation gets a fresh request budget. Never retry in the same pass.
+                $state['pending'] = $state['deferred'];
+                $state['deferred'] = [];
+                $this->checkpoint($key, $state);
+            } elseif ($done && ($apply || $this->option('resume'))) {
                 Cache::forget($key);
                 if ($recent && $apply) {
-                    Cache::put($key.':success', $state['started'], 86400);
+                    if (! $state['invalid'] && ! $state['exhausted']) {
+                        Cache::put($key.':success', $state['started'], 86400);
+                    }
                     if ($state['after'] === null) {
                         Cache::forget($key.':rotation');
                     } else {
@@ -177,15 +212,12 @@ class InstagramInboxReconcile extends Command
                 }
             }
         } catch (Throwable $e) {
-            if (! ($e instanceof VerificationFailed && $e->reason === 'budget')) {
-                $failed = true;
-                $this->counts['unresolved']++;
-                $provider = $e instanceof VerificationFailed || in_array($e->getMessage(), ['incomplete', 'unavailable', 'invalid_page'], true);
-                $this->counts['provider_failures'] += (int) $provider;
-                $this->warn($e instanceof VerificationFailed ? $e->reason : 'Incomplete scan. Check connection and provider data.');
-                if ($apply && $e instanceof VerificationFailed && $e->retryAfter) {
-                    Cache::put($this->generation.':cooldown', true, $e->retryAfter);
-                }
+            $reason = $this->category($e);
+            $failed = $reason !== 'request_budget';
+            $this->record($reason);
+            $this->warn('stop: '.$reason);
+            if ($e instanceof VerificationFailed && $e->retryAfter) {
+                Cache::put($this->generation.':cooldown', true, $e->retryAfter);
             }
         } finally {
             $lock->release();
@@ -197,11 +229,80 @@ class InstagramInboxReconcile extends Command
         foreach ($this->counts as $name => $value) {
             $this->line("$name: $value");
         }
-        $remaining = $state['pending'] ?? [];
-        $this->line('remaining: '.($failed && ! $remaining ? 'unknown' : count($remaining).(isset($state['after']) ? ' plus further pages' : '')));
-        $this->line('scan: '.(! $done || $failed ? 'incomplete' : ($recent ? 'recent window only' : 'complete within accessible window')));
+        $remaining = [...($state['pending'] ?? []), ...($state['deferred'] ?? [])];
+        $retry = count(array_filter($remaining, fn ($row) => isset($row['attempts'])));
+        $outstanding = $retry + ($state['invalid'] ?? 0) + ($state['exhausted'] ?? 0);
+        $this->line('deferred: '.$retry);
+        $this->line('exhausted: '.($state['exhausted'] ?? 0));
+        $this->line('outstanding: '.$outstanding);
+        $this->line('remaining: '.($failed && ! $remaining ? 'unknown' : count($remaining).(isset($state['after']) && ! $done ? ' plus further pages' : '')));
+        $this->line('scan: '.match (true) {
+            $failed || ! $done => 'incomplete',
+            $outstanding > 0 => 'partial with unresolved conversations',
+            $recent => 'recent window only',
+            default => 'complete within accessible window',
+        });
 
-        return $this->counts['unresolved'] > 0 ? self::FAILURE : self::SUCCESS;
+        return $failed || $outstanding > 0 ? self::FAILURE : self::SUCCESS;
+    }
+
+    private function deferConversation(array &$state, array $row, string $reason): void
+    {
+        $row['attempts'] = ($row['attempts'] ?? 0) + 1;
+        if ($row['attempts'] >= self::MAX_ATTEMPTS) {
+            $state['exhausted']++;
+
+            return;
+        }
+
+        // A malformed cursor cannot be replayed safely. Restart only that conversation.
+        if (in_array($reason, ['invalid_message_page', 'message_cursor_stalled'], true)) {
+            unset($row['progress']);
+        } else {
+            $row['progress'] = $state['messages'] ?? $row['progress'] ?? null;
+        }
+        $state['deferred'][] = $row;
+    }
+
+    private function category(Throwable $error, bool $conversation = false): string
+    {
+        if ($error instanceof VerificationFailed) {
+            return match ($error->reason) {
+                'budget' => 'request_budget',
+                'token_rejected' => 'authentication_failed',
+                'permission_denied' => 'permission_denied',
+                'rate_limited' => 'rate_limited',
+                'account_mismatch' => 'account_mismatch',
+                'provider_rejected' => $conversation ? 'conversation_rejected' : 'provider_rejected',
+                'unavailable' => 'provider_unavailable',
+                default => 'unexpected_failure',
+            };
+        }
+        if ($error instanceof InvalidFormatException) {
+            return 'invalid_data';
+        }
+
+        return match ($error->getMessage()) {
+            'invalid_identifier', 'invalid_timestamp', 'invalid_participants' => 'invalid_data',
+            'invalid_page' => match (true) {
+                ! $conversation => 'invalid_conversation_page',
+                $error->getCode() === MessagingClient::REPEATED_CURSOR => 'message_cursor_stalled',
+                default => 'invalid_message_page',
+            },
+            'incomplete' => 'incomplete_response',
+            'unavailable' => 'provider_unavailable',
+            'obsolete' => 'generation_changed',
+            'account_changed', 'disconnected' => 'account_mismatch',
+            default => 'unexpected_failure',
+        };
+    }
+
+    private function record(string $reason): void
+    {
+        $this->counts[$reason] = ($this->counts[$reason] ?? 0) + 1;
+        if (! in_array($reason, ['invalid_data', 'request_budget', 'generation_changed', 'unexpected_failure'], true)) {
+            $this->counts['provider_failures']++;
+        }
     }
 
     private function checkpoint(string $key, array $state): void
@@ -213,12 +314,12 @@ class InstagramInboxReconcile extends Command
 
     private function messages(MessagingClient $client, InboxStore $store, array $row, array &$state, string $key, bool $recent): void
     {
-        $progress = $state['messages'] ?? ['after' => null, 'ids' => [], 'pages' => []];
+        $progress = $state['messages'] ?? $row['progress'] ?? ['after' => null, 'ids' => [], 'pages' => []];
         do {
             $a = $this->account();
             $cursor = $progress['after'];
             if (isset($progress['pages'][$cursor])) {
-                throw new RuntimeException('invalid_page');
+                throw new RuntimeException('invalid_page', MessagingClient::REPEATED_CURSOR);
             }
             [$items,$next] = $client->messagePage($a, $row['id'], $cursor, 20 - count($progress['ids']));
             $progress['pages'][$cursor] = true;
@@ -236,8 +337,8 @@ class InstagramInboxReconcile extends Command
                     $progress['ids'][$hash] = true;
                 }
             }
-            if ($next !== null && ! $messages) {
-                throw new RuntimeException('invalid_page');
+            if ($next !== null && (! $messages || isset($progress['pages'][$next]))) {
+                throw new RuntimeException('invalid_page', MessagingClient::REPEATED_CURSOR);
             }
             $this->compare($store, $row, $messages, $recent ? $state['since'] : null);
             $progress['after'] = $next;

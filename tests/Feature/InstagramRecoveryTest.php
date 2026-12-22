@@ -6,9 +6,12 @@ use App\Models\InstagramAccount;
 use App\Models\User;
 use App\Services\Instagram\InboxStore;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class InstagramRecoveryTest extends TestCase
@@ -133,7 +136,7 @@ class InstagramRecoveryTest extends TestCase
 
             return Http::response(str_contains($r->url(), '/conversations') ? ['data' => [$this->thread()]] : ['id' => '11']);
         });
-        $this->artisan(self::COMMAND.' --apply')->assertFailed();
+        $this->artisan(self::COMMAND.' --apply')->expectsOutput('stop: generation_changed')->assertFailed();
         $this->assertDatabaseCount('instagram_messages', 0);
     }
 
@@ -143,7 +146,7 @@ class InstagramRecoveryTest extends TestCase
         Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$this->thread()]])
             ->push(['data' => [$this->message()], 'paging' => ['next' => 'https://graph.facebook.com/ignore', 'cursors' => ['after' => 'nextPage']]])
             ->push(['id' => '11'])->push(['data' => [$this->message('two')]]);
-        $this->artisan(self::COMMAND.' --apply --recent')->expectsOutput('scan: incomplete')->assertSuccessful();
+        $this->artisan(self::COMMAND.' --apply --recent')->expectsOutput('stop: request_budget')->expectsOutput('provider_failures: 0')->expectsOutput('scan: incomplete')->assertSuccessful();
         Http::assertSentCount(3);
         $this->artisan(self::COMMAND.' --apply --recent --resume')->expectsOutput('scan: recent window only')->assertSuccessful();
         Http::assertSent(fn ($r) => str_contains($r->url(), '/thread22/messages?') && ($r['after'] ?? null) === 'nextPage');
@@ -188,7 +191,8 @@ class InstagramRecoveryTest extends TestCase
         $command = self::COMMAND.' --apply --resume';
         $this->artisan($command.' --limit=1')->expectsOutput('unresolved: 1')->expectsOutput('remaining: 1')->assertFailed();
         $this->artisan($command)->expectsOutput('provider_failures: 1')->expectsOutput('remaining: 1')->assertFailed();
-        $this->artisan($command)->expectsOutput('recovered_messages: 1')->assertSuccessful();
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')
+            ->expectsOutput('outstanding: 1')->expectsOutput('scan: partial with unresolved conversations')->assertFailed();
         Http::assertNotSent(fn ($r) => str_contains($r->url(), '/thread22/messages'));
         $this->assertDatabaseMissing('instagram_contacts', ['participant_id' => '44']);
         $this->assertDatabaseCount('instagram_messages', 1);
@@ -222,5 +226,103 @@ class InstagramRecoveryTest extends TestCase
         Http::assertSent(fn ($r) => ($r['after'] ?? null) === 'third');
         $this->assertDatabaseCount('instagram_conversations', 1);
         $this->assertDatabaseCount('instagram_messages', 1);
+    }
+
+    public function test_legacy_preview_defers_inaccessible_thread_and_bounds_retries(): void
+    {
+        $key = 'inbox:reconcile:'.$this->account->inboxGeneration().':all:preview';
+        $state = ['pending' => [$this->thread(), $this->thread('33')], 'after' => null, 'pages' => ['' => true],
+            'seen' => [], 'started' => now()->timestamp, 'since' => now()->subHour()->timestamp];
+        Cache::put($key, Crypt::encrypt($state), 3600);
+        $error = ['error' => ['code' => 100, 'message' => 'private-provider-detail']];
+        Http::fakeSequence()->push(['id' => '11'])->push($error, 400)->push(['data' => [$this->message('valid', '33')]])
+            ->push(['id' => '11'])->push($error, 400)->push(['id' => '11'])->push($error, 400);
+        $command = self::COMMAND.' --resume';
+        $this->artisan($command)->expectsOutput('examined: 2')->expectsOutput('missing_conversations: 2')
+            ->expectsOutput('missing_messages: 1')->expectsOutput('conversation_rejected: 1')
+            ->expectsOutput('deferred: 1')->doesntExpectOutputToContain('thread22')
+            ->doesntExpectOutputToContain('private')->doesntExpectOutputToContain($this->account->inbox_access_token)->assertFailed();
+        $this->assertStringNotContainsString('thread22', Cache::get($key));
+        $this->artisan($command)->expectsOutput('examined: 1')->expectsOutput('deferred: 1')->assertFailed();
+        $this->artisan($command)->expectsOutput('deferred: 0')->expectsOutput('exhausted: 1')
+            ->expectsOutput('scan: partial with unresolved conversations')->assertFailed();
+        $this->assertDatabaseCount('instagram_contacts', 0);
+        Http::assertSentCount(7);
+    }
+
+    #[TestWith([['data' => [], 'paging' => ['next' => 'bad']], 'invalid_message_page'])]
+    #[TestWith([['partial' => true], 'incomplete_response'])]
+    #[TestWith([['data' => [], 'paging' => ['next' => 'https://graph.facebook.com/next', 'cursors' => ['after' => 'privateCursor']]], 'message_cursor_stalled'])]
+    public function test_bad_message_pages_do_not_block_following_rows(array $bad, string $category): void
+    {
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$this->thread(), $this->thread('33')]])
+            ->push($bad)->push(['data' => [$this->message('good', '33')]])
+            ->push(['id' => '11'])->push(['data' => [$this->message()]]);
+        $command = self::COMMAND.' --apply --resume';
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')->expectsOutput($category.': 1')
+            ->doesntExpectOutputToContain('privateCursor')->assertFailed();
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')->expectsOutput('outstanding: 0')->assertSuccessful();
+        $this->assertDatabaseCount('instagram_messages', 2);
+        $this->assertDatabaseCount('instagram_conversations', 2);
+    }
+
+    public function test_repeated_cursor_restarts_only_affected_conversation_without_duplicate_import(): void
+    {
+        $page = ['data' => [$this->message()], 'paging' => ['next' => 'https://graph.facebook.com/ignored', 'cursors' => ['after' => 'privateCursor']]];
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$this->thread(), $this->thread('33')]])
+            ->push($page)->push($page)->push(['data' => [$this->message('other', '33')]])
+            ->push(['id' => '11'])->push(['data' => [$this->message(), $this->message('second')]]);
+        $command = self::COMMAND.' --apply --resume';
+        $this->artisan($command)->expectsOutput('message_cursor_stalled: 1')->doesntExpectOutputToContain('privateCursor')->assertFailed();
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')->expectsOutput('existing_messages: 1')->assertSuccessful();
+        Http::assertNotSent(fn ($r) => str_contains($r->url(), '/thread33/messages') && isset($r['after']));
+        $this->assertDatabaseCount('instagram_messages', 3);
+        $this->assertDatabaseCount('instagram_conversations', 2);
+    }
+
+    #[TestWith([401, 190, 'authentication_failed'])]
+    #[TestWith([403, 10, 'permission_denied'])]
+    #[TestWith([429, 4, 'rate_limited'])]
+    public function test_global_failures_preserve_the_pending_head(int $status, int $code, string $category): void
+    {
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [$this->thread(), $this->thread('33')]])
+            ->push(['error' => ['code' => $code]], $status, ['Retry-After' => '180'])
+            ->push(['id' => '11'])->push(['data' => [$this->message()]])->push(['data' => [$this->message('other', '33')]]);
+        $command = self::COMMAND.' --resume';
+        $this->artisan($command)->expectsOutput('stop: '.$category)->expectsOutput('examined: 1')
+            ->expectsOutput('missing_conversations: 1')->expectsOutput('deferred: 0')->expectsOutput('remaining: 2')->assertFailed();
+        if ($status === 429) {
+            $this->artisan($command)->expectsOutput('stop: cooldown')->assertFailed();
+            $this->travel(4)->minutes();
+        }
+        Http::assertSentCount(3);
+        $this->artisan($command)->expectsOutput('missing_messages: 2')->assertSuccessful();
+        $this->assertDatabaseCount('instagram_messages', 0);
+    }
+
+    public function test_provider_outage_stops_requests_and_invalid_discovery_is_global(): void
+    {
+        Http::fakeSequence()->push(['id' => '11'])->push(['data' => [], 'paging' => ['next' => 'bad']])
+            ->push(['id' => '11'])->push(['data' => [$this->thread(), $this->thread('33')]])->push([], 503);
+        $this->artisan(self::COMMAND)->expectsOutput('stop: invalid_conversation_page')->assertFailed();
+        $this->artisan(self::COMMAND.' --resume')->expectsOutput('stop: provider_circuit_open')
+            ->expectsOutput('provider_unavailable: 1')->expectsOutput('remaining: 2')->expectsOutput('scan: incomplete')->assertFailed();
+        Http::assertSentCount(5);
+    }
+
+    public function test_consecutive_ambiguous_failures_pause_before_the_next_thread(): void
+    {
+        $rows = array_map($this->thread(...), ['22', '33', '44', '55']);
+        $sequence = Http::fakeSequence()->push(['id' => '11'])->push(['data' => $rows]);
+        foreach (range(1, 3) as $attempt) {
+            $sequence->push(['partial' => true]);
+        }
+        $sequence->push(['id' => '11'])->push(['data' => [$this->message('next', '55')]]);
+        $command = self::COMMAND.' --resume --apply';
+        $this->artisan($command)->expectsOutput('stop: provider_circuit_open')->expectsOutput('examined: 3')
+            ->expectsOutput('deferred: 3')->expectsOutput('remaining: 4')->assertFailed();
+        Http::assertSentCount(5);
+        $this->artisan($command)->expectsOutput('recovered_messages: 1')->expectsOutput('deferred: 3')->assertFailed();
+        $this->assertSame('55', $this->account->conversations()->sole()->contact->participant_id);
     }
 }
