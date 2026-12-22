@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Events\InstagramMessageReceived;
 use App\Jobs\ProcessInstagramWebhook;
+use App\Jobs\RefreshInstagramAvatar;
 use App\Models\InstagramAccount;
 use App\Models\InstagramMessage;
 use App\Models\User;
@@ -81,6 +82,49 @@ class InstagramWebhookTest extends TestCase
     private function seedThread(array $messages = []): void
     {
         app(InboxStore::class)->save($this->account, self::THREAD + ['updated_time' => now()->subHour()->timestamp], ['name' => 'Example'], $messages);
+    }
+
+    public function test_avatar_is_private_and_bursts_use_one_profile_lookup(): void
+    {
+        $this->seedThread();
+        $this->deliver([$this->notification('avatar.1'), $this->notification('avatar.2')])->assertOk();
+        $this->work();
+        Queue::assertPushed(RefreshInstagramAvatar::class, 1);
+        Http::assertNothingSent();
+
+        $url = 'https://example.cdninstagram.com/photo';
+        Http::fake(['*/22*' => Http::response(['id' => '22', 'profile_pic' => $url])]);
+        $job = Queue::pushed(RefreshInstagramAvatar::class)->first();
+        app()->call([$job, 'handle']);
+        app()->call([$job, 'handle']);
+        Http::assertSentCount(1);
+        $contact = $this->account->conversations()->sole()->contact;
+        $this->assertSame($url, $contact->avatar);
+        $this->assertNotSame($url, $contact->getRawOriginal('avatar'));
+        $this->assertDatabaseCount('instagram_messages', 2);
+    }
+
+    #[TestWith([403, ['error' => ['code' => 230]]])]
+    #[TestWith([200, ['id' => '22', 'profile_pic' => 'https://invalid.example/photo']])]
+    public function test_denied_or_invalid_avatar_preserves_prior_photo(int $status, array $response): void
+    {
+        $this->seedThread();
+        $thread = $this->account->conversations()->sole();
+        $url = 'https://example.cdninstagram.com/old';
+        $thread->contact->forceFill(['avatar' => $url])->saveOrFail();
+        Http::fake(['*/22*' => Http::response($response, $status)]);
+        $job = new RefreshInstagramAvatar($this->account->id, $thread->id, $this->account->inboxGeneration());
+        app()->call([$job, 'handle']);
+        Http::assertSentCount(1);
+        $this->assertSame($url, $thread->contact->fresh()->avatar);
+    }
+
+    public function test_obsolete_avatar_job_skips_network(): void
+    {
+        $this->seedThread();
+        $job = new RefreshInstagramAvatar($this->account->id, $this->account->conversations()->sole()->id, 'obsolete');
+        app()->call([$job, 'handle']);
+        Http::assertNothingSent();
     }
 
     public function test_exact_handshake_and_private_routes(): void

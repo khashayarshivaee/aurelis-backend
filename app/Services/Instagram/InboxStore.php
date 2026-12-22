@@ -2,6 +2,7 @@
 
 namespace App\Services\Instagram;
 
+use App\Jobs\RefreshInstagramAvatar;
 use App\Models\InstagramAccount;
 use App\Models\InstagramContact;
 use App\Models\InstagramConversation;
@@ -70,7 +71,7 @@ final class InboxStore
                 $contact->$key = mb_substr($this->safeText($a, trim($value)), 0, 255);
             }
         }
-        $avatar = $this->privateSource($a, $profile['profile_pic'] ?? null);
+        $avatar = $this->avatarSource($a, $profile);
         if ($avatar !== null) {
             $contact->avatar = $avatar;
         }
@@ -150,6 +151,9 @@ final class InboxStore
             if (! $incoming) {
                 InboxReplies::reconcile($message);
             }
+            if ($webhook && $incoming && $message->wasRecentlyCreated) {
+                DB::afterCommit(fn () => RefreshInstagramAvatar::enqueue($a, $thread->id));
+            }
             $inserted += (int) $message->wasRecentlyCreated;
             $seen = [];
             foreach ($item['attachments']['data'] ?? [] as $index => $file) {
@@ -197,6 +201,11 @@ final class InboxStore
         $decoded = rawurldecode($text);
 
         return str_contains(strtolower($decoded), 'access_token') || str_contains($decoded, InstagramCredentials::token($a, 'inbox'));
+    }
+
+    public function avatarSource(InstagramAccount $a, #[\SensitiveParameter] array $profile): ?string
+    {
+        return $this->privateSource($a, $profile['profile_pic'] ?? null);
     }
 
     private function privateSource(InstagramAccount $a, #[\SensitiveParameter] mixed $url): ?string
