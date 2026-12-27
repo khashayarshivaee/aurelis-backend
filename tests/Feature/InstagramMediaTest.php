@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Jobs\SyncInstagramMedia;
 use App\Models\InstagramAccount;
+use App\Models\InstagramComment;
 use App\Models\InstagramMedia;
 use App\Models\InstagramMediaChild;
 use App\Models\InstagramMediaInsight;
@@ -44,6 +45,66 @@ class InstagramMediaTest extends TestCase
     private function sync(string $state = 'success', string $mode = 'full'): void
     {
         $this->postJson(self::API.'/sync', ['mode' => $mode])->assertAccepted()->assertJsonPath('data.state', $state)->assertDontSee($this->token);
+    }
+
+    private function commentsFixture(array $responses): int
+    {
+        $this->admin();
+        $queue = Http::fakeSequence()->push(['data' => [
+            ['id' => '501', 'media_type' => 'IMAGE', 'comments_count' => 3, 'timestamp' => '2025-11-02T03:00:00+0300'],
+        ]]);
+        foreach ($responses as $response) {
+            $queue->push($response);
+        }
+        $this->sync();
+        $this->account->refresh()->forceFill([
+            'unified_login' => true, 'inbox_access_token' => $this->token,
+            'connection_snapshot' => ['features' => ['comments' => 'available']],
+        ])->save();
+
+        return InstagramMedia::where('media_id', '501')->sole()->id;
+    }
+
+    public function test_comments_preview_then_idempotent_import_keeps_replies_and_privacy(): void
+    {
+        $base = ['timestamp' => '2025-11-02T04:00:00+0300', 'username' => 'example', 'text' => 'private sample 💎'];
+        $next = ['next' => 'https://example.invalid/never', 'cursors' => ['after' => 'cursor1']];
+        $root = ['id' => '601', 'hidden' => false, 'like_count' => 0, 'replies' => [
+            'data' => [['id' => '602'] + $base], 'paging' => $next,
+        ]] + $base;
+        $sequence = [['data' => [$root]], ['data' => [['id' => '603'] + $base]]];
+        $id = $this->commentsFixture([...$sequence, ...$sequence, ...$sequence]);
+        $this->artisan('instagram:comments-import')->expectsOutput('replies: 2')->assertSuccessful();
+        $this->assertDatabaseCount('instagram_comments', 0);
+        foreach ([3, 0] as $expected) {
+            $this->artisan('instagram:comments-import', ['--media' => $id, '--apply' => true])
+                ->expectsOutput('inserted: '.$expected)->assertSuccessful();
+        }
+        $this->assertDatabaseCount('instagram_comments', 3);
+        $reply = InstagramComment::where('comment_id', '603')->sole();
+        $this->assertSame('601', $reply->parent_comment_id);
+        $this->assertSame($base['text'], $reply->body);
+        $this->assertNotSame($base['text'], $reply->getRawOriginal('body'));
+        $this->assertFalse(InstagramComment::where('comment_id', '601')->sole()->hidden);
+        Http::assertNotSent(fn ($request) => str_contains($request->url(), 'example.invalid'));
+    }
+
+    public function test_comments_repeated_cursor_prevents_partial_import(): void
+    {
+        $paging = ['next' => 'https://example.invalid', 'cursors' => ['after' => 'same']];
+        $id = $this->commentsFixture([
+            ['data' => [['id' => '601', 'timestamp' => '2025-11-02T04:00:00+0300']], 'paging' => $paging],
+            ['data' => [], 'paging' => $paging],
+        ]);
+        $this->artisan('instagram:comments-import', ['--media' => $id, '--apply' => true])
+            ->expectsOutput('stop: invalid_page')->assertFailed();
+        $this->assertDatabaseCount('instagram_comments', 0);
+    }
+
+    public function test_comments_apply_requires_explicit_media(): void
+    {
+        $this->artisan('instagram:comments-import', ['--apply' => true])->assertFailed();
+        Http::assertNothingSent();
     }
 
     public function test_cursor_traversal_carousels_metadata_and_confidentiality(): void

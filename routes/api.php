@@ -5,6 +5,7 @@ use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Controllers\InboxConnectionController;
 use App\Http\Controllers\InstagramAccountController;
 use App\Http\Controllers\InstagramAnalyticsController;
+use App\Http\Controllers\InstagramCommentController;
 use App\Http\Controllers\InstagramInboxController;
 use App\Http\Controllers\InstagramMediaController;
 use App\Http\Controllers\InstagramMediaProxyController;
@@ -12,6 +13,7 @@ use App\Http\Controllers\InstagramWebhookController;
 use App\Http\Controllers\PublishingController;
 use App\Http\Controllers\UnifiedInstagramController;
 use App\Http\Middleware\RequireActiveUser;
+use App\Services\Instagram\CommentRealtime;
 use App\Services\Instagram\InboxRealtime;
 use App\Services\Instagram\ReplyMedia;
 use Illuminate\Support\Facades\Route;
@@ -116,3 +118,18 @@ Route::prefix('v1/instagram/inbox')->controller(InstagramInboxController::class)
 
 Route::get('v1/instagram/reply-media/{name}', [ReplyMedia::class, 'download'])
     ->where('name', '[a-f0-9-]{36}\.[a-z0-9]{3,4}')->middleware('signed')->name('reply.media');
+
+Route::prefix('v1/instagram/comments')->controller(InstagramCommentController::class)
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:dashboard', 'cache.headers:no_store', 'throttle:90,1,comments'])
+    ->where(['comment' => '[1-9][0-9]{0,17}'])->group(function (): void {
+        Route::get('', 'index');
+        Route::get('sync-status', 'status');
+        Route::post('search', 'index')->middleware('throttle:30,1,comments-search');
+        Route::get('{comment}', 'show');
+        Route::post('broadcasting/auth', [CommentRealtime::class, 'authorize'])->middleware('throttle:15,1,comments-channel');
+        Route::middleware('can:administrator')->group(function (): void {
+            Route::post('sync', 'sync')->middleware('throttle:4,1,comments-sync');
+            Route::post('{comment}/read', 'read');
+            Route::post('{comment}/{action}', 'action')->where('action', 'reply|hide|unhide|delete')->middleware('throttle:15,1,comments-write');
+        });
+    });

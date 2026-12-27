@@ -59,7 +59,7 @@ final class InstagramWebhooks
                     if (! is_array($item) || array_is_list($item)) {
                         return false;
                     }
-                    if (! $active || (string) $entry['id'] !== $a->instagram_user_id) {
+                    if ((! $active && ! ($a && $group === 'changes' && ($item['field'] ?? null) === 'comments' && CommentImport::available($a))) || (string) $entry['id'] !== $a->instagram_user_id) {
                         continue;
                     }
                     $row = $this->normalize($a, $item, $group, $entry['time'] ?? null);
@@ -133,6 +133,13 @@ final class InstagramWebhooks
         $at = $this->timestamp($item['timestamp'] ?? $time);
         $payload = null;
         $identity = [$type, $item, $item['timestamp'] ?? $time];
+        if ($type === 'comments' && CommentImport::available($a)) {
+            $value = $item['value'] ?? null;
+            if (is_array($value) && is_string($value['id'] ?? null) && preg_match('/^[1-9][0-9]{0,31}$/D', $value['id'])) {
+                $identity = [$type, InstagramCredentials::generation($a), $value['id']];
+                $payload = Crypt::encryptString(json_encode(array_intersect_key($value, array_flip(['id', 'parent_id', 'media', 'text', 'from', 'timestamp'])), JSON_THROW_ON_ERROR));
+            }
+        }
         if ($type === 'messages') {
             $from = $item['sender']['id'] ?? null;
             $to = $item['recipient']['id'] ?? null;
@@ -164,7 +171,7 @@ final class InstagramWebhooks
         }
 
         return [
-            'instagram_account_id' => $a->id, 'generation' => $a->inboxGeneration(),
+            'instagram_account_id' => $a->id, 'generation' => $type === 'comments' ? InstagramCredentials::generation($a) : $a->inboxGeneration(),
             'dedup_key' => hash('sha256', $a->inboxScope().json_encode($this->canonical($identity), JSON_THROW_ON_ERROR)),
             'type' => $type, 'provider_at' => $at?->format('Y-m-d H:i:s.v'), 'payload' => $payload,
             'status' => $payload ? 'pending' : ($type === 'invalid' ? 'failed' : 'ignored'),
@@ -182,13 +189,14 @@ final class InstagramWebhooks
         if ($keys !== null) {
             $due->whereIn('dedup_key', $keys);
         }
-        foreach ($due->orderBy('available_at')->limit(100)->pluck('id') as $id) {
+        foreach ($due->orderBy('available_at')->limit(100)->get(['id', 'type']) as $dueEvent) {
+            $id = $dueEvent->id;
             $row = $this->events()->where('id', $id)->where('status', 'pending');
             if (! (clone $row)->where('available_at', '<=', now())->update(['status' => 'queued', 'available_at' => now()->addMinutes(5)])) {
                 continue;
             }
             try {
-                Queue::pushOn(config('services.instagram.webhook.queue'), new ProcessInstagramWebhook($id));
+                Queue::pushOn($dueEvent->type === 'comments' ? 'instagram-comments' : config('services.instagram.webhook.queue'), new ProcessInstagramWebhook($id));
             } catch (Throwable) {
                 $this->events()->where('id', $id)->where('status', 'queued')->update(['status' => 'pending', 'error' => 'dispatch', 'available_at' => now()->addMinute()]);
                 break;
@@ -216,6 +224,13 @@ final class InstagramWebhooks
     private function account(object $event, bool $lock = false): InstagramAccount
     {
         $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->when($lock, fn ($q) => $q->lockForUpdate())->find($event->instagram_account_id);
+        if ($event->type === 'comments') {
+            if (! self::configured() || ! $a || ! CommentImport::available($a) || InstagramCredentials::generation($a) !== $event->generation) {
+                throw new VerificationFailed('account_mismatch', 'Connection changed.');
+            }
+
+            return $a;
+        }
         if (! self::configured() || ! $a || $a->status === 'disconnected' || $a->inboxGeneration() !== $event->generation) {
             throw new VerificationFailed('account_mismatch', 'Connection changed.');
         }
@@ -253,17 +268,24 @@ final class InstagramWebhooks
             }
             $account = $this->account($event);
             $payload = json_decode(Crypt::decryptString($event->payload), true, 40, JSON_THROW_ON_ERROR);
-            $conversation = $this->messages->resolve($account, $payload['peer']);
+            $conversation = $event->type === 'comments'
+                ? app(CommentImport::class)->webhook($account, $payload, $event->provider_at ? CarbonImmutable::parse($event->provider_at, 'UTC')->timestamp : 0)
+                : $this->messages->resolve($account, $payload['peer']);
             DB::transaction(function () use ($event, $payload, $conversation, $lease) {
                 $account = $this->account($event, true);
                 if (! (clone $lease)->lockForUpdate()->first()) {
                     return;
                 }
-                $this->messages->save($account, $conversation, $payload, CarbonImmutable::parse($event->provider_at, 'UTC'));
+                if ($event->type === 'comments') {
+                    app(CommentImport::class)->persist($account, $conversation[0], $conversation[1], true, true);
+                } else {
+                    $this->messages->save($account, $conversation, $payload, CarbonImmutable::parse($event->provider_at, 'UTC'));
+                }
                 (clone $lease)->update(['status' => 'processed', 'processed_at' => now(), 'error' => null, 'payload' => null, 'available_at' => null]);
             }, 3);
         } catch (Throwable $e) {
             $reason = match (true) {
+                $event->type === 'comments' && in_array($e->getMessage(), ['invalid_comment', 'invalid_target', 'invalid_parent', 'invalid_identifier', 'parent_changed', 'invalid_field'], true) => 'invalid_comment',
                 $e instanceof VerificationFailed => $e->reason,
                 $e instanceof DecryptException, $e instanceof \JsonException => 'invalid_message',
                 $e->getMessage() === 'account_changed' => 'account_mismatch',

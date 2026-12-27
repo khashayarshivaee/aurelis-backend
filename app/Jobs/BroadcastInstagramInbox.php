@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Models\InstagramAccount;
+use App\Services\Instagram\CommentRealtime;
 use App\Services\Instagram\InboxRealtime;
 use Illuminate\Broadcasting\PrivateChannel;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -26,11 +27,13 @@ final class BroadcastInstagramInbox implements ShouldQueue
     public function handle(): void
     {
         $a = InstagramAccount::where('slot', InstagramAccount::SLOT)->find($this->data['account_id']);
-        if (! $a || (InboxRealtime::settings($a)['channel'] ?? null) !== $this->channel) {
+        $comments = str_starts_with($this->channel, 'instagram.comments.');
+        $settings = $a ? ($comments ? CommentRealtime::settings($a) : InboxRealtime::settings($a)) : null;
+        if (($settings['channel'] ?? null) !== $this->channel) {
             return;
         }
         try {
-            Broadcast::connection('reverb')->broadcast([new PrivateChannel($this->channel)], 'inbox.changed', $this->data);
+            Broadcast::connection('reverb')->broadcast([new PrivateChannel($this->channel)], $comments ? 'comments.changed' : 'inbox.changed', $this->data);
         } catch (Throwable) {
             throw new RuntimeException('Inbox broadcast transport unavailable.');
         }

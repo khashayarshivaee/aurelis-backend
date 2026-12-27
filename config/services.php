@@ -33,6 +33,7 @@ return [
             'batch' => (int) env('INSTAGRAM_INBOX_RECOVERY_BATCH', 25),
             'interval' => (int) env('INSTAGRAM_INBOX_RECOVERY_INTERVAL', 15),
         ],
+        'comment_requests' => (int) env('INSTAGRAM_COMMENT_REQUESTS', 12),
         'inbox_timeout' => (int) env('INSTAGRAM_INBOX_TIMEOUT', 60),
         'inbox_ipv4' => (bool) env('INSTAGRAM_INBOX_IPV4', true),
         'proxy_streams' => (int) env('INSTAGRAM_PROXY_MAX_STREAMS', 24),

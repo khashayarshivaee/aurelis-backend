@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Models\InstagramAccount;
+use App\Services\Instagram\InstagramCredentials;
 use App\Services\Instagram\InstagramWebhooks;
 use App\Services\Instagram\WebhookSubscriptions;
 use Illuminate\Console\Command;
@@ -40,6 +41,11 @@ class InstagramWebhookStatus extends Command
         $this->line('Last processed UTC: '.((clone $events)->where('status', 'processed')->max('processed_at') ?? 'never'));
         foreach ((clone $events)->whereNotNull('error')->selectRaw('error,count(*) as total,max(received_at) as last_received')->groupBy('error')->get() as $row) {
             $this->line($row->error.': '.$row->total.' last received UTC: '.$row->last_received);
+        }
+        $comments = DB::table('instagram_webhook_events')->where('instagram_account_id', $a->id)
+            ->where('generation', InstagramCredentials::generation($a))->where('type', 'comments');
+        foreach ($comments->selectRaw('status,count(*) as total')->groupBy('status')->get() as $row) {
+            $this->line('Comments '.$row->status.': '.$row->total);
         }
         if ($this->option('remote')) {
             try {
