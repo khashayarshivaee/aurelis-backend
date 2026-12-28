@@ -17,7 +17,7 @@ class SyncInstagramMedia implements ShouldQueue
 
     public bool $failOnTimeout = true;
 
-    public function __construct(public int $accountId, public string $key, public string $owner, public bool $incremental) {}
+    public function __construct(public int $accountId, public string $key, public string $owner, public bool $incremental, public bool $automatic = false) {}
 
     public function handle(MediaSync $sync): void
     {

@@ -27,6 +27,14 @@ return [
             'verify_token' => env('INSTAGRAM_WEBHOOK_VERIFY_TOKEN'),
             'queue' => env('INSTAGRAM_WEBHOOK_QUEUE', 'instagram-webhooks'),
         ],
+        'sync' => [
+            'enabled' => env('INSTAGRAM_SYNC_ENABLED', false) === true,
+            'incremental' => env('INSTAGRAM_SYNC_INCREMENTAL', '*/30 * * * *'),
+            'full' => env('INSTAGRAM_SYNC_FULL', '0 2 * * *'),
+            'account' => env('INSTAGRAM_SYNC_ACCOUNT', '0 */6 * * *'),
+            'insights' => env('INSTAGRAM_SYNC_INSIGHTS', '0 3 * * *'),
+            'budget' => (int) env('INSTAGRAM_SYNC_INSIGHT_BUDGET', 100),
+        ],
         'recovery' => [
             'enabled' => (bool) env('INSTAGRAM_INBOX_RECOVERY_ENABLED', false),
             'requests' => (int) env('INSTAGRAM_INBOX_RECOVERY_REQUESTS', 12),

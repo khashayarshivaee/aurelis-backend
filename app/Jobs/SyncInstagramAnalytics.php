@@ -17,7 +17,12 @@ class SyncInstagramAnalytics implements ShouldQueue
 
     public bool $failOnTimeout = true;
 
-    public function __construct(public int $accountId, public string $key, public string $owner, public int $step = 0) {}
+    public function __construct(public int $accountId, public string $key, public string $owner, public int $step = 0, public bool $automatic = false) {}
+
+    public function statusKey(): string
+    {
+        return $this->automatic ? $this->key.':automatic' : $this->key;
+    }
 
     public function handle(AnalyticsSync $sync): void
     {

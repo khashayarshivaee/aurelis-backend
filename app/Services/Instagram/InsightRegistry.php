@@ -43,16 +43,35 @@ final class InsightRegistry
 
     public static function plan(string $from, string $to): array
     {
+        $tasks = self::periods($from, $to);
+        foreach (self::DIMENSIONS as $dimension) {
+            $tasks[] = ['kind' => 'audience', 'metrics' => ['follower_demographics'], 'dimension' => $dimension];
+        }
+        $tasks[] = ['kind' => 'activity', 'metrics' => ['online_followers']];
+
+        return [...$tasks, ...self::daily($from, $to)];
+    }
+
+    public static function recent(string $from, string $to): array
+    {
+        return [...self::periods($from, $to), ...self::daily($from, $to)];
+    }
+
+    private static function periods(string $from, string $to): array
+    {
         $tasks = [['kind' => 'profile']];
         foreach ([[$from, $to], self::previous($from, $to)] as $range) {
             if ($range) {
                 array_push($tasks, ...self::window($range[0], $range[1], 'period', self::ACCOUNT));
             }
         }
-        foreach (self::DIMENSIONS as $dimension) {
-            $tasks[] = ['kind' => 'audience', 'metrics' => ['follower_demographics'], 'dimension' => $dimension];
-        }
-        $tasks[] = ['kind' => 'activity', 'metrics' => ['online_followers']];
+
+        return $tasks;
+    }
+
+    private static function daily(string $from, string $to): array
+    {
+        $tasks = [];
         for ($day = CarbonImmutable::parse($from); $day->toDateString() <= $to; $day = $day->addDay()) {
             array_push($tasks, ...self::window($day->toDateString(), $day->toDateString(), 'daily', self::TREND));
         }

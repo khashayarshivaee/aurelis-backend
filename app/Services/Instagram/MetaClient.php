@@ -70,7 +70,7 @@ class MetaClient
         $code = $response->json('error.code');
         $code = is_int($code) ? $code : null;
         if ($response->status() === 429 || in_array($code, [4, 17, 32, 613, 80002], true)) {
-            throw new HttpException(503, 'Instagram is limiting requests. Try again later.', headers: ['Retry-After' => '60']);
+            throw new HttpException(503, 'Instagram is limiting requests. Try again later.', headers: ['Retry-After' => (string) max(60, (int) $response->header('Retry-After'))]);
         }
         if (in_array($response->status(), [400, 401, 403], true) || ($response->successful() && $response->json('error') !== null)) {
             throw match (true) {
@@ -115,7 +115,7 @@ class MetaClient
     }
 
     /** @return \Generator<int, array> */
-    public function mediaPages(InstagramAccount $account, ?string $album = null): \Generator
+    public function mediaPages(InstagramAccount $account, ?string $album = null, bool $automatic = false): \Generator
     {
         if (! in_array($account->provider, ['facebook', 'instagram'], true)) {
             throw new HttpException(422, 'Unknown Instagram login method.');
@@ -136,6 +136,9 @@ class MetaClient
         $received = 0;
         do {
             InstagramCredentials::ensureCurrent($account);
+            if ($automatic && ! AutomaticSync::eligible($account, 'media')) {
+                throw new HttpException(422, 'Instagram media synchronization is paused.');
+            }
             $result = $this->request($facebook ? 'graph.facebook.com' : 'graph.instagram.com', $path, InstagramCredentials::token($account, 'media'), $query, inventory: true);
             if (! is_array($result['data'] ?? null) || ! array_is_list($result['data'])) {
                 throw new HttpException(502, 'Invalid media response.');
@@ -189,7 +192,7 @@ class MetaClient
         return $result['data'];
     }
 
-    public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook, bool $optional = false): array
+    public function profile(string $userId, #[SensitiveParameter] string $token, bool $facebook, bool $optional = false, ?\Closure $beforeFallback = null): array
     {
         $fields = 'id,username,biography,profile_picture_url,followers_count,follows_count,media_count';
         try {
@@ -200,6 +203,7 @@ class MetaClient
             if (! $optional || $e->providerCode !== 100) {
                 throw $e;
             }
+            $beforeFallback?->__invoke();
             $data = $this->facebook($userId, $token, ['fields' => 'id,username']);
         }
         $id = $data[$facebook ? 'id' : 'user_id'] ?? null;

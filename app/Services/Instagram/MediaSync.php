@@ -30,7 +30,7 @@ final class MediaSync
             'refresh_allowed' => $account && InstagramCapabilities::allows($account, 'media'), 'total' => $account?->activeMedia()->count() ?? 0, 'last_synced_at' => $account?->media_synced_at?->toISOString()];
     }
 
-    public function start(InstagramAccount $account, bool $incremental = false): void
+    public function start(InstagramAccount $account, bool $incremental = false, bool $automatic = false): void
     {
         abort_unless(InstagramCapabilities::allows($account, 'media'), 409, 'Verify Instagram media access.');
         $key = $this->key($account);
@@ -40,7 +40,7 @@ final class MediaSync
         }
         try {
             Cache::put($key, ['state' => 'queued'], 1200);
-            Bus::dispatch(new SyncInstagramMedia($account->id, $key, $lock->owner(), $incremental));
+            Bus::dispatch(new SyncInstagramMedia($account->id, $key, $lock->owner(), $incremental, $automatic));
         } catch (Throwable) {
             Cache::put($key, ['state' => 'failed'], 3600);
             $lock->release();
@@ -74,7 +74,7 @@ final class MediaSync
             $albums = [];
             $token = InstagramCredentials::token($account, 'media');
             // Do not hold database locks across network calls. Commit only after every page succeeds.
-            foreach ($this->client->mediaPages($account) as $page) {
+            foreach ($this->client->mediaPages($account, automatic: $job->automatic) as $page) {
                 $normalized = array_map(fn ($row) => $this->normalizer->normalize($row, $token), $page);
                 $known = $job->incremental ? $account->activeMedia()->whereIn('media_id', array_column($normalized, 'media_id'))->pluck('media_id')->flip() : collect();
                 foreach ($normalized as $post) {
@@ -86,7 +86,7 @@ final class MediaSync
                         continue;
                     }
                     if ($post['kind'] === 'carousel') {
-                        foreach ($this->client->mediaPages($account, $id) as $children) {
+                        foreach ($this->client->mediaPages($account, $id, $job->automatic) as $children) {
                             foreach ($children as $child) {
                                 $asset = $this->normalizer->normalize($child, $token, true);
                                 if (! $asset['media_type'] || isset($albums[$id][$asset['media_id']])) {
@@ -103,6 +103,9 @@ final class MediaSync
                     $processed++;
                 }
                 Cache::put($job->key, ['state' => 'running', 'processed' => $processed], 1200);
+                if ($job->automatic && $job->incremental && $page && $known->count() === count($page)) {
+                    break;
+                }
             }
             // Only a full traversal can produce absence evidence. Confirm it independently
             // against the same live identity, even when the feed appears completely empty.
@@ -114,6 +117,7 @@ final class MediaSync
                     if (! $complete) {
                         throw new RuntimeException;
                     }
+                    $this->checkConnection($account, $job);
                     $this->client->confirmMediaCount($account, count($posts));
                 }
             }
@@ -165,7 +169,7 @@ final class MediaSync
                 InstagramAccount::whereKey($account->id)->where('unified_login', false)->where('access_token', $account->getRawOriginal('access_token'))->update(['status' => $state]);
             }
         } catch (HttpException $e) {
-            $state = isset($e->getHeaders()['Retry-After']) ? 'rate_limited' : 'failed';
+            $state = isset($account) && AutomaticSync::throttle($account, $e) ? 'rate_limited' : 'failed';
         } catch (Throwable) {
             // Provider details and request parameters must never reach logs or the failed job payload.
             $state = 'failed';
@@ -195,7 +199,8 @@ final class MediaSync
 
     private function checkConnection(InstagramAccount $account, SyncInstagramMedia $job): void
     {
-        if ($this->key($account) !== $job->key || $account->connectionStatus() !== 'connected') {
+        if ($this->key($account) !== $job->key || $account->connectionStatus() !== 'connected'
+            || ($job->automatic && ! AutomaticSync::eligible($account, 'media'))) {
             throw new RuntimeException;
         }
     }

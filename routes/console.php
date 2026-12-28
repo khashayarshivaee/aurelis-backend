@@ -2,6 +2,7 @@
 
 use App\Jobs\PublishInstagram;
 use App\Publishing\Uploads;
+use App\Services\Instagram\AutomaticSync;
 use App\Services\Instagram\InboxReplies;
 use App\Services\Instagram\InstagramWebhooks;
 use App\Services\Instagram\ReplyMedia;
@@ -25,4 +26,17 @@ if ($recovery['enabled']) {
     $interval = in_array($recovery['interval'], [5, 10, 15, 20, 30], true) ? $recovery['interval'] : 15;
     Schedule::command('instagram:inbox-reconcile --apply --recent --resume --limit='.max(1, min(50, $recovery['batch'])))
         ->cron("*/$interval * * * *")->withoutOverlapping(10)->runInBackground();
+}
+
+$sync = config('services.instagram.sync');
+if ($sync['enabled']) {
+    $full = Schedule::call(fn () => app(AutomaticSync::class)->dispatch('full'))
+        ->name('instagram:sync-full')->timezone('UTC')->cron($sync['full'])->withoutOverlapping(10);
+    Schedule::call(fn () => app(AutomaticSync::class)->dispatch('incremental'))
+        ->name('instagram:sync-incremental')->timezone('UTC')->cron($sync['incremental'])
+        ->skip(fn () => $full->isDue(app()))->withoutOverlapping(10);
+    foreach (['account', 'insights'] as $mode) {
+        Schedule::call(fn () => app(AutomaticSync::class)->dispatch($mode))
+            ->name("instagram:sync-$mode")->timezone('UTC')->cron($sync[$mode])->withoutOverlapping(10);
+    }
 }
