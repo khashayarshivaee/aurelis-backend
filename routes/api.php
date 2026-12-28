@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\CrmCustomerController;
 use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Controllers\InboxConnectionController;
 use App\Http\Controllers\InstagramAccountController;
@@ -132,4 +133,17 @@ Route::prefix('v1/instagram/comments')->controller(InstagramCommentController::c
             Route::post('{comment}/read', 'read');
             Route::post('{comment}/{action}', 'action')->where('action', 'reply|hide|unhide|delete')->middleware('throttle:15,1,comments-write');
         });
+    });
+
+Route::prefix('v1/crm/customers')->controller(CrmCustomerController::class)
+    ->middleware(['auth:sanctum', 'can:administrator', RequireActiveUser::class, 'cache.headers:no_store', 'throttle:120,1,crm'])
+    ->where(['customer' => '[1-9][0-9]{0,17}'])->group(function (): void {
+        Route::get('/', 'index');
+        Route::post('/', 'store');
+        Route::post('search', 'search');
+        Route::get('{customer}', 'show');
+        Route::patch('{customer}', 'update');
+        Route::post('{customer}/archive', 'archive');
+        Route::post('{customer}/restore', 'restore');
+        Route::post('{customer}/sources', 'link');
     });
