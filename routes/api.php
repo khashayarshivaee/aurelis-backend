@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CrmCustomerController;
+use App\Http\Controllers\CrmLeadController;
 use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Controllers\InboxConnectionController;
 use App\Http\Controllers\InstagramAccountController;
@@ -146,4 +147,21 @@ Route::prefix('v1/crm/customers')->controller(CrmCustomerController::class)
         Route::post('{customer}/archive', 'archive');
         Route::post('{customer}/restore', 'restore');
         Route::post('{customer}/sources', 'link');
+    });
+
+Route::prefix('v1/crm/leads')->controller(CrmLeadController::class)
+    ->middleware(['auth:sanctum', 'can:administrator', RequireActiveUser::class, 'cache.headers:no_store', 'throttle:120,1,crm'])
+    ->where(['lead' => '[1-9][0-9]{0,17}'])->group(function (): void {
+        Route::get('/', 'index');
+        Route::post('search', 'search');
+        Route::post('/', 'store');
+        Route::get('pipeline', 'pipeline');
+        Route::get('assignees', 'assignees');
+        Route::get('{lead}', 'show');
+        Route::patch('{lead}', 'update');
+        Route::post('{lead}/stage', 'stage');
+        Route::post('{lead}/reopen', 'reopen');
+        Route::post('{lead}/archive', 'archive');
+        Route::post('{lead}/restore', 'restore');
+        Route::get('{lead}/history', 'history');
     });
