@@ -78,14 +78,53 @@ final class CrmReminderController extends Controller
         return $this->count($request);
     }
 
+    public function realtime(Request $request): JsonResponse
+    {
+        return $this->response(['data' => $this->settings($request->user()->id)]);
+    }
+
+    private function settings(int $id): ?array
+    {
+        $connection = config('broadcasting.connections.reverb');
+        $public = config('reverb.apps.apps.0.options');
+        $host = $public['host'] ?? null;
+        $port = filter_var($public['port'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 65535]]);
+        if (! config('services.crm_reminders.enabled') || blank($connection['key'] ?? null)
+            || blank($connection['secret'] ?? null) || blank($connection['app_id'] ?? null)
+            || ! is_string($host) || ! $this->publicHost($host) || $port === false || ! is_bool($public['useTLS'] ?? null)) {
+            return null;
+        }
+
+        return [
+            'key' => $connection['key'],
+            'host' => $host,
+            'port' => $port,
+            'tls' => $public['useTLS'],
+            'channel' => 'crm.reminders.'.$id,
+            'lifetime_seconds' => (int) config('session.lifetime') * 60,
+        ];
+    }
+
+    private function publicHost(string $host): bool
+    {
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) !== false;
+        }
+
+        return str_contains($host, '.') && filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+            && ! preg_match('/(?:^|\.)(?:localhost|local|internal|lan|home|corp)$/iD', $host)
+            && ! preg_match('/^[0-9.]+$/D', $host);
+    }
+
     public function authorize(Request $request): JsonResponse
     {
         $input = $request->validate(['channel_name' => 'required|string|max:150', 'socket_id' => ['required', 'string', 'max:64', 'regex:/^\d+\.\d+$/D']]);
         $id = $request->user()->id;
-        $channel = 'crm.reminders.'.$id;
+        abort_unless(config('services.crm_reminders.enabled'), 403);
+        $settings = $this->settings($id);
+        abort_unless($settings, 503, 'Realtime unavailable.');
+        $channel = $settings['channel'];
         abort_unless($input['channel_name'] === 'private-'.$channel, 403);
-        $config = config('broadcasting.connections.reverb');
-        abort_if(blank($config['key']) || blank($config['secret']) || blank($config['app_id']), 503, 'Realtime unavailable.');
         $driver = Broadcast::connection('reverb');
         $driver->channel($channel, fn ($user) => $user->id === $id && $user->can('administrator'));
 

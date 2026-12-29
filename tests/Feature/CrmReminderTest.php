@@ -146,9 +146,64 @@ final class CrmReminderTest extends TestCase
         $this->getJson(self::API)->assertJsonPath('data.0.id', 3)->assertJsonPath('meta.total', 1);
     }
 
+    private function configureRealtime(): void
+    {
+        config([
+            'broadcasting.connections.reverb.key' => 'test-key',
+            'broadcasting.connections.reverb.secret' => 'test-secret',
+            'broadcasting.connections.reverb.app_id' => 'test-app',
+            'broadcasting.connections.reverb.options.host' => '10.0.0.1',
+            'reverb.apps.apps.0.options' => ['host' => 'ws.example.org', 'port' => '8443', 'useTLS' => true],
+            'session.lifetime' => 45,
+        ]);
+    }
+
+    public function test_realtime_settings_are_public_and_recipient_specific(): void
+    {
+        $this->configureRealtime();
+        config(['services.instagram.realtime.enabled' => false]);
+        $path = self::API.'/realtime';
+        $this->getJson($path.'?user_id=999')->assertOk()->assertHeaderContains('Cache-Control', 'no-store')
+            ->assertExactJson(['data' => [
+                'key' => 'test-key', 'host' => 'ws.example.org', 'port' => 8443, 'tls' => true,
+                'channel' => 'crm.reminders.'.$this->admin->id, 'lifetime_seconds' => 2700,
+            ]]);
+        $other = User::factory()->create(['role' => 'administrator']);
+        $this->actingAs($other);
+        $this->getJson($path)->assertJsonPath('data.channel', 'crm.reminders.'.$other->id);
+        $this->actingAs(User::factory()->create(['role' => 'administrator', 'is_active' => false]));
+        $this->getJson($path)->assertForbidden();
+        $this->actingAs(User::factory()->create());
+        $this->getJson($path)->assertForbidden();
+        $this->app['auth']->forgetGuards();
+        $this->getJson($path)->assertUnauthorized();
+    }
+
+    public function test_unavailable_realtime_disables_discovery_and_authorization(): void
+    {
+        $payload = ['channel_name' => 'private-crm.reminders.'.$this->admin->id, 'socket_id' => '123.456'];
+        foreach ([
+            ['services.crm_reminders.enabled', false],
+            ['broadcasting.connections.reverb.secret', ''],
+            ['broadcasting.connections.reverb.app_id', null],
+            ['broadcasting.connections.reverb.key', null],
+            ['reverb.apps.apps.0.options.host', '127.0.0.1'],
+            ['reverb.apps.apps.0.options.host', '10.0.0.1'],
+            ['reverb.apps.apps.0.options.host', 'reverb.internal'],
+            ['reverb.apps.apps.0.options.host', ''],
+            ['reverb.apps.apps.0.options.port', 65536],
+            ['reverb.apps.apps.0.options.useTLS', null],
+        ] as [$setting, $value]) {
+            $this->configureRealtime();
+            config(['services.crm_reminders.enabled' => true, $setting => $value]);
+            $this->getJson(self::API.'/realtime')->assertOk()->assertHeaderContains('Cache-Control', 'no-store')->assertExactJson(['data' => null]);
+            $this->postJson(self::API.'/broadcasting/auth', $payload)->assertStatus($value === false ? 403 : 503);
+        }
+    }
+
     public function test_private_channel_authorization_is_recipient_scoped(): void
     {
-        config(['broadcasting.connections.reverb.key' => 'test-key', 'broadcasting.connections.reverb.secret' => 'test-secret', 'broadcasting.connections.reverb.app_id' => 'test-app']);
+        $this->configureRealtime();
         $path = self::API.'/broadcasting/auth';
         $payload = ['channel_name' => 'private-crm.reminders.'.$this->admin->id, 'socket_id' => '123.456'];
         $this->postJson($path, $payload)->assertOk()->assertHeaderContains('Cache-Control', 'no-store')->assertJsonStructure(['auth']);

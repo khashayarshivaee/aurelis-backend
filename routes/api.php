@@ -181,6 +181,7 @@ Route::prefix('v1/crm')->middleware(['auth:sanctum', 'can:administrator', Requir
         Route::prefix('reminders')->controller(CrmReminderController::class)->group(function (): void {
             Route::get('/', 'index');
             Route::get('unread-count', 'count');
+            Route::get('realtime', 'realtime');
             Route::post('read', 'bulk');
             Route::post('broadcasting/auth', 'authorize')->middleware('throttle:15,1,crm-channel');
             Route::post('{reminder}/read', 'read');
