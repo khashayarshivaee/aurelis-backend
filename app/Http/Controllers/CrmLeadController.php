@@ -6,9 +6,9 @@ use App\Models\CrmCustomer;
 use App\Models\CrmLead;
 use App\Models\InstagramAccount;
 use App\Models\User;
+use App\Services\CrmFollowUps;
 use Brick\Math\BigDecimal;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,7 +16,6 @@ use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 
@@ -219,7 +218,7 @@ final class CrmLeadController extends Controller
         ksort($fields);
         $fingerprint = hash('sha256', json_encode($fields, JSON_THROW_ON_ERROR));
         try {
-            return $this->transaction(function () use ($admin, $clientId, $fields, $fingerprint): JsonResponse {
+            return CrmFollowUps::transaction(function () use ($admin, $clientId, $fields, $fingerprint): JsonResponse {
                 $existing = CrmLead::where('client_id', $clientId)->first();
                 if ($existing) {
                     return $this->replay($existing, $admin, $fingerprint);
@@ -233,7 +232,7 @@ final class CrmLeadController extends Controller
                 $lead->created_by = $lead->updated_by = $admin;
                 $lead->client_id = $clientId;
                 $lead->creation_fingerprint = $fingerprint;
-                $lead->save();
+                CrmFollowUps::save($lead);
                 $lead->recordStage(null);
 
                 return $this->summary($lead, 201);
@@ -254,7 +253,7 @@ final class CrmLeadController extends Controller
     {
         $fields = $this->fields($request, false);
 
-        return $this->transaction(function () use ($request, $lead, $fields): JsonResponse {
+        return CrmFollowUps::transaction(function () use ($request, $lead, $fields): JsonResponse {
             $record = CrmLead::lockForUpdate()->findOrFail($lead);
             abort_if($record->archived_at || $record->closed_at, 409, 'Restore or reopen the lead before editing.');
             $this->verifyReferences($fields);
@@ -286,7 +285,7 @@ final class CrmLeadController extends Controller
         $target = $input['status'] ?? 'new';
         $reason = $input['reason'] ?? null;
 
-        return $this->transaction(function () use ($request, $lead, $input, $target, $reason, $reopen): JsonResponse {
+        return CrmFollowUps::transaction(function () use ($request, $lead, $input, $target, $reason, $reopen): JsonResponse {
             $record = CrmLead::lockForUpdate()->findOrFail($lead);
             abort_if($record->archived_at, 409, 'Restore the lead first.');
             $previous = $record->status;
@@ -326,7 +325,7 @@ final class CrmLeadController extends Controller
 
     private function setArchive(int $lead, int $admin, bool $archived): JsonResponse
     {
-        return $this->transaction(function () use ($lead, $admin, $archived): JsonResponse {
+        return CrmFollowUps::transaction(function () use ($lead, $admin, $archived): JsonResponse {
             $record = CrmLead::lockForUpdate()->findOrFail($lead);
             if ($archived === ($record->archived_at !== null)) {
                 return $this->summary($record);
@@ -341,27 +340,8 @@ final class CrmLeadController extends Controller
     private function save(CrmLead $record, int $admin): JsonResponse
     {
         $record->updated_by = $admin;
-        $record->save();
+        CrmFollowUps::save($record);
 
         return $this->summary($record);
-    }
-
-    private function transaction(\Closure $operation): JsonResponse
-    {
-        try {
-            return DB::transaction(function () use ($operation): JsonResponse {
-                // SQLite ignores FOR UPDATE, so acquire its writer lock before reading.
-                if (DB::getDriverName() === 'sqlite') {
-                    DB::update('update crm_leads set id = id where 0 = 1');
-                }
-
-                return $operation();
-            }, 5);
-        } catch (UniqueConstraintViolationException $error) {
-            throw $error;
-        } catch (QueryException) {
-            Log::error('CRM lead write failed.');
-            abort(503, 'Lead write unavailable.');
-        }
     }
 }

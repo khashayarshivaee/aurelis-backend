@@ -2,7 +2,9 @@
 
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CrmCustomerController;
+use App\Http\Controllers\CrmFollowUpController;
 use App\Http\Controllers\CrmLeadController;
+use App\Http\Controllers\CrmReminderController;
 use App\Http\Controllers\DashboardOverviewController;
 use App\Http\Controllers\InboxConnectionController;
 use App\Http\Controllers\InstagramAccountController;
@@ -164,4 +166,23 @@ Route::prefix('v1/crm/leads')->controller(CrmLeadController::class)
         Route::post('{lead}/archive', 'archive');
         Route::post('{lead}/restore', 'restore');
         Route::get('{lead}/history', 'history');
+    });
+
+Route::prefix('v1/crm')->middleware(['auth:sanctum', 'can:administrator', RequireActiveUser::class, 'cache.headers:no_store', 'throttle:120,1,crm'])
+    ->where(['lead' => '[1-9][0-9]{0,17}', 'reminder' => '[1-9][0-9]{0,17}'])->group(function (): void {
+        Route::controller(CrmFollowUpController::class)->group(function (): void {
+            Route::get('follow-ups', 'index');
+            Route::get('follow-ups/counters', 'counters');
+            Route::get('leads/{lead}/follow-ups/history', 'history');
+            Route::post('leads/{lead}/follow-ups/schedule', 'schedule');
+            Route::post('leads/{lead}/follow-ups/reschedule', 'reschedule');
+            Route::post('leads/{lead}/follow-ups/complete', 'complete');
+        });
+        Route::prefix('reminders')->controller(CrmReminderController::class)->group(function (): void {
+            Route::get('/', 'index');
+            Route::get('unread-count', 'count');
+            Route::post('read', 'bulk');
+            Route::post('broadcasting/auth', 'authorize')->middleware('throttle:15,1,crm-channel');
+            Route::post('{reminder}/read', 'read');
+        });
     });

@@ -2,6 +2,7 @@
 
 use App\Jobs\PublishInstagram;
 use App\Publishing\Uploads;
+use App\Services\CrmReminders;
 use App\Services\Instagram\AutomaticSync;
 use App\Services\Instagram\InboxReplies;
 use App\Services\Instagram\InstagramWebhooks;
@@ -20,6 +21,11 @@ Schedule::call(fn () => app(ReplyMedia::class)->cleanup())->name('instagram:repl
 Schedule::call(fn () => InboxReplies::recover())->name('instagram:reply-recovery')->everyMinute()->withoutOverlapping(5);
 Schedule::call(fn () => app(InstagramWebhooks::class)->recover())->name('instagram:webhooks-recover')->everyMinute()->withoutOverlapping(5);
 Schedule::call(fn () => app(InstagramWebhooks::class)->cleanup())->name('instagram:webhooks-cleanup')->daily()->withoutOverlapping(30);
+
+if (config('services.crm_reminders.enabled')) {
+    Schedule::call(fn () => app(CrmReminders::class)->generate())
+        ->name('crm:reminders')->everyFiveMinutes()->withoutOverlapping(10);
+}
 
 $recovery = config('services.instagram.recovery');
 if ($recovery['enabled']) {

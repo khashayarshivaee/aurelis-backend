@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'crm_reminders' => ['enabled' => env('CRM_REMINDERS_ENABLED', false)],
 
     /*
     |--------------------------------------------------------------------------

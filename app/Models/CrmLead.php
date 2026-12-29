@@ -24,13 +24,14 @@ final class CrmLead extends Model
 
     protected $hidden = ['internal_notes', 'lost_reason', 'client_id', 'creation_fingerprint'];
 
-    protected $attributes = ['status' => 'new', 'currency' => 'AED', 'priority' => 'normal', 'lead_source' => 'manual'];
+    protected $attributes = ['follow_up_revision' => 0, 'status' => 'new', 'currency' => 'AED', 'priority' => 'normal', 'lead_source' => 'manual'];
 
     protected function casts(): array
     {
         return [
             'estimated_value' => 'decimal:2',
             'next_follow_up_at' => 'immutable_datetime',
+            'follow_up_revision' => 'integer',
             'closed_at' => 'immutable_datetime',
             'archived_at' => 'immutable_datetime',
             'internal_notes' => 'encrypted',
