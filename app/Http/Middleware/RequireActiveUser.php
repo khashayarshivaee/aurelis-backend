@@ -13,8 +13,10 @@ class RequireActiveUser
     {
         if (! $request->user()->is_active) {
             Auth::guard('web')->logout();
-            $request->session()->invalidate();
-            $request->session()->regenerateToken();
+            if ($request->hasSession()) {
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+            }
 
             return response()->json(['message' => 'Account unavailable.'], 403);
         }

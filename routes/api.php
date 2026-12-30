@@ -6,6 +6,8 @@ use App\Http\Controllers\CrmFollowUpController;
 use App\Http\Controllers\CrmLeadController;
 use App\Http\Controllers\CrmReminderController;
 use App\Http\Controllers\DashboardOverviewController;
+use App\Http\Controllers\DiamondShapeController;
+use App\Http\Controllers\DiamondWeightController;
 use App\Http\Controllers\InboxConnectionController;
 use App\Http\Controllers\InstagramAccountController;
 use App\Http\Controllers\InstagramAnalyticsController;
@@ -186,4 +188,13 @@ Route::prefix('v1/crm')->middleware(['auth:sanctum', 'can:administrator', Requir
             Route::post('broadcasting/auth', 'authorize')->middleware('throttle:15,1,crm-channel');
             Route::post('{reminder}/read', 'read');
         });
+    });
+
+Route::prefix('v1/jewellery')->name('jewellery.')
+    ->middleware(['auth:sanctum', RequireActiveUser::class, 'can:administrator', 'cache.headers:no_store'])
+    ->group(function (): void {
+        Route::apiResource('diamond-shapes', DiamondShapeController::class)->only(['index', 'store', 'update'])->parameters(['diamond-shapes' => 'shape'])->names('shapes');
+        Route::apiResource('diamond-weights', DiamondWeightController::class)->only(['index', 'store', 'update'])->parameters(['diamond-weights' => 'weight'])->names('weights');
+        Route::get('diamond-shapes/{shape}/weights', [DiamondShapeController::class, 'weights']);
+        Route::put('diamond-shapes/{shape}/weights', [DiamondShapeController::class, 'updateWeights'])->name('weights.replace');
     });
